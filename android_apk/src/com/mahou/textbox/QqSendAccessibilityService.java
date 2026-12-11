@@ -1,571 +1,559 @@
 package com.mahou.textbox;
 
 import android.accessibilityservice.AccessibilityService;
-import android.accessibilityservice.AccessibilityServiceInfo;
-import android.accessibilityservice.GestureDescription;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
-import android.graphics.Path;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.provider.MediaStore;
+import android.provider.MediaStore.Images.Media;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Toast;
-import androidx.core.content.ContextCompat;
 import org.json.JSONObject;
-import java.io.File;
-import java.io.FileInputStream;
+
+import java.io.IOException;
 import java.io.OutputStream;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
-/** One explicit user request, one generated image, one existing conversation. Never chooses a recipient. */
+/** The QQ 9.3.90 album flow verified on vivo. A request belongs to one chat and one image. */
 public final class QqSendAccessibilityService extends AccessibilityService {
     static final String ACTION_RESULT = "com.mahou.textbox.DIRECT_SEND_RESULT";
-    static final String ACTION_BEGIN = "com.mahou.textbox.DIRECT_SEND_BEGIN";
-    interface SendCallback { void onResult(String problem); }
+    static final String QQ = "com.tencent.mobileqq";
+    private static final String ID = QQ + ":id/";
     private static final String STORE = "mahou_send_temporary_media";
+    private static final String ALBUM_PREFIX = "MahouSend-";
+    private static final long KEEP_AFTER_SEND_MS = 60_000L;
     private static volatile QqSendAccessibilityService instance;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private volatile SendSession session;
-    private volatile boolean closed;
+    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final Runnable advance = this::step;
+    private volatile SendSession session;
+    private static final long EDITOR_RETURN_MS = 3000L;
 
-    enum Stage { PREPARING, OPEN_ALBUM, OPEN_FOLDERS, FIND_ALBUM, SELECT_IMAGE, VERIFY_SELECTION, WAIT_RETURN }
-    static final class SendSession {
-        final String id = UUID.randomUUID().toString();
-        final String target, conversation;
-        final long deadline = SystemClock.elapsedRealtime() + 20000;
-        final String album = "魔裁-" + id.substring(0, 8);
-        final String filename = "mahou-" + id + ".png";
+    private enum Stage { RETURN_FROM_EDITOR, PREPARING, OPEN_ALBUM, OPEN_FOLDERS, CHOOSE_FOLDER, SELECT_IMAGE, SEND, RETURN }
+
+    interface SendResult { void finished(String state, String message); }
+
+    private static final class SendSession {
+        final long started = SystemClock.elapsedRealtime();
+        final String album = ALBUM_PREFIX + UUID.randomUUID().toString().substring(0, 8);
+        final ChatTarget chat;
+        final RenderParams image;
+        final SendResult result;
+        AccessibilityNodeInfo previousImage;
         Stage stage = Stage.PREPARING;
-        Uri media;
-        long nextAction;
-        int moreClicks, folderScrolls;
+        volatile Uri media;
+        int albumWindow = -1;
+        int folderScrolls;
+        long earliestAction;
         boolean sendClicked;
-        Stage logged;
-        SendSession(String target, String conversation) { this.target = target; this.conversation = conversation; }
+
+        SendSession(ChatTarget chat, RenderParams image, SendResult result) {
+            this.chat = chat;
+            this.image = image;
+            this.result = result;
+        }
     }
 
-    static boolean isTarget(String name) {
-        return "com.tencent.mobileqq".equals(name) || "com.tencent.tim".equals(name)
-                || BuildConfig.DEBUG && "com.mahou.imeclient".equals(name);
+    static final class ChatTarget implements android.os.Parcelable {
+        final int window;
+        final String title;
+
+        private ChatTarget(AccessibilityNodeInfo root) {
+            window = root.getWindowId();
+            AccessibilityNodeInfo header = view(root, "3xa");
+            title = text(header);
+        }
+
+        private ChatTarget(android.os.Parcel source) {
+            window = source.readInt();
+            title = source.readString();
+        }
+
+        public static final Creator<ChatTarget> CREATOR = new Creator<>() {
+            @Override public ChatTarget createFromParcel(android.os.Parcel source) { return new ChatTarget(source); }
+            @Override public ChatTarget[] newArray(int size) { return new ChatTarget[size]; }
+        };
+
+        @Override public int describeContents() { return 0; }
+
+        @Override public void writeToParcel(android.os.Parcel destination, int flags) {
+            destination.writeInt(window);
+            destination.writeString(title);
+        }
+
+        boolean matches(AccessibilityNodeInfo root) {
+            if (root == null || root.getWindowId() != window || !isChat(root)) return false;
+            AccessibilityNodeInfo header = view(root, "3xa");
+            return title.equals(text(header));
+        }
     }
-    static boolean isAvailable() { return instance != null && !instance.closed && Build.VERSION.SDK_INT >= 29; }
 
     static boolean isEnabled(Context context) {
-        if (Build.VERSION.SDK_INT < 29 || context == null) return false;
-        if (isAvailable()) return true;
         String enabled = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        if (enabled == null || enabled.isEmpty()) return false;
-        ComponentName component = new ComponentName(context, QqSendAccessibilityService.class);
-        String full = component.flattenToString();
-        String brief = component.flattenToShortString();
-        for (String item : enabled.split(":")) if (full.equals(item) || brief.equals(item)) return true;
+        if (enabled == null) return false;
+        ComponentName name = new ComponentName(context, QqSendAccessibilityService.class);
+        for (String service : enabled.split(":")) {
+            if (name.equals(ComponentName.unflattenFromString(service))) return true;
+        }
         return false;
     }
 
     static String status(Context context) {
+        QqSendAccessibilityService service = instance;
         try {
-            QqSendAccessibilityService service = instance;
-            return new JSONObject().put("enabled", isEnabled(context)).put("connected", isAvailable())
+            return new JSONObject().put("enabled", isEnabled(context)).put("connected", service != null)
                     .put("supported", Build.VERSION.SDK_INT >= 29)
                     .put("busy", service != null && service.session != null).toString();
-        } catch (Exception ignored) { return "{}"; }
+        } catch (org.json.JSONException error) {
+            throw new IllegalStateException(error);
+        }
     }
 
-    static void openSettings(Context context) {
-        Intent settings = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (context instanceof Activity) {
-            new AlertDialog.Builder(context).setTitle("QQ 辅助发送")
-                    .setMessage("开启后，只有你点发送时才会读取当前 QQ/TIM 界面，打开本次生成图片的临时相册并点击发送。不会选择群或好友，不上传聊天内容。你可以随时在系统无障碍设置中关闭。")
-                    .setNegativeButton("取消", null).setPositiveButton("去开启", (dialog, which) -> context.startActivity(settings)).show();
-        } else {
-            Toast.makeText(context, "请开启“魔裁 QQ 辅助发送”，返回当前聊天后再点发送", Toast.LENGTH_LONG).show();
-            context.startActivity(settings);
+    static boolean supportsVersion(Context context) {
+        if (Build.VERSION.SDK_INT < 29) return false;
+        try {
+            PackageInfo qq = context.getPackageManager().getPackageInfo(QQ, 0);
+            return "9.3.90".equals(qq.versionName) && qq.getLongVersionCode() == 17090;
+        } catch (PackageManager.NameNotFoundException error) {
+            return false;
         }
+    }
+
+    static boolean isAvailable(Context context) {
+        return supportsVersion(context) && isEnabled(context) && instance != null;
+    }
+
+    static void openSettings(Activity activity) {
+        if (Build.VERSION.SDK_INT < 29) {
+            Toast.makeText(activity, "自动发送需要 Android 10 或更新版本", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(activity).setTitle("QQ 辅助发送")
+                .setMessage("开启后，每次你点魔裁的“发到 QQ”，它会识别当前聊天与本次临时相册，选中一张刚生成的图片并点 QQ 发送。只支持 QQ 9.3.90，界面内容在本机处理。可随时在系统无障碍设置中关闭。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("打开系统设置", (dialog, which) ->
+                        activity.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)))
+                .show();
     }
 
     static void openChat(Context context) {
-        Intent launch = context.getPackageManager().getLaunchIntentForPackage("com.tencent.mobileqq");
+        Intent launch = context.getPackageManager().getLaunchIntentForPackage(QQ);
         if (launch == null) launch = context.getPackageManager().getLaunchIntentForPackage("com.tencent.tim");
-        if (launch == null) { Toast.makeText(context, "尚未安装 QQ 或 TIM", Toast.LENGTH_SHORT).show(); return; }
+        if (launch == null) {
+            Toast.makeText(context, "尚未安装 QQ 或 TIM", Toast.LENGTH_SHORT).show();
+            return;
+        }
         context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        Toast.makeText(context, "在要发送的聊天里打开魔裁，点发送即可", Toast.LENGTH_LONG).show();
+        Toast.makeText(context, "在要发送的聊天里打开魔裁，点发到 QQ", Toast.LENGTH_LONG).show();
     }
 
-    // The keyboard and this service run in different processes. A static instance in the keyboard is always empty.
-    static void request(Context context, File image, String target, SendCallback callback) {
-        if (Build.VERSION.SDK_INT < 29) { callback.onResult("QQ 辅助发送需要 Android 10 或更新版本"); return; }
-        if (image == null || !image.isFile() || image.length() == 0 || image.length() > 12 * 1024 * 1024) {
-            callback.onResult("图片数据无效，请重新生成"); return;
-        }
-        if (!isEnabled(context)) { callback.onResult("请先在设置中开启“QQ 辅助发送”"); return; }
+    static ChatTarget captureChat() {
+        if (instance == null) return null;
+        AccessibilityNodeInfo root = instance.foreground();
+        return isChat(root) ? new ChatTarget(root) : null;
+    }
+
+    static String begin(MahouInputMethodService ime, RenderParams image) {
+        return begin(ime, image, null, ime::onDirectSendFinished);
+    }
+
+    static String sendFromEditor(ImeEditorActivity editor, RenderParams image, ChatTarget originalChat) {
+        if (originalChat == null) return "无法确认原聊天，请回到 QQ 再发图";
+        if (!supportsVersion(editor)) return "自动发送试用版适用于 QQ 9.3.90";
+        Context app = editor.getApplicationContext();
+        return begin(editor, image, originalChat, (state, message) ->
+                Toast.makeText(app, message,
+                        "submitted".equals(state) ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show());
+    }
+
+    private static String begin(Context context, RenderParams image, ChatTarget expectedChat,
+                                SendResult result) {
         QqSendAccessibilityService service = instance;
-        if (service != null && !service.closed) { callback.onResult(service.start(image, target)); return; }
-        Intent intent = new Intent(ACTION_BEGIN).setPackage(context.getPackageName());
-        intent.putExtra("path", image.getAbsolutePath());
-        intent.putExtra("target", target == null ? "" : target);
-        context.sendOrderedBroadcast(intent, null, new BroadcastReceiver() {
-            @Override public void onReceive(Context ignored, Intent done) {
-                int code = getResultCode();
-                String problem = code == 1 ? null : code == 2 ? getResultData() : "辅助发送正在连接，请稍候再点一次发送";
-                // #region agent log
-                Log.i("MahouDebug", "assist request pid=" + android.os.Process.myPid() + " code=" + code);
-                // #endregion
-                callback.onResult(problem);
-            }
-        }, null, 0, null, null);
-    }
-
-    private final BroadcastReceiver beginRequest = new BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) {
-            if (intent == null || !ACTION_BEGIN.equals(intent.getAction())) return;
-            String path = intent.getStringExtra("path");
-            String problem = start(path == null ? null : new File(path), intent.getStringExtra("target"));
-            if (problem == null) setResultCode(1);
-            else { setResultCode(2); setResultData(problem); }
-            // #region agent log
-            Log.i("MahouDebug", "assist accept pid=" + android.os.Process.myPid() + " ok=" + (problem == null));
-            // #endregion
+        if (service == null) {
+            return isEnabled(context) ? "QQ 辅助发送正在连接，请稍后重试" : "请先在魔裁设置中开启 QQ 辅助发送";
         }
-    };
-
-    private String start(File image, String target) {
-        if (session != null) return "上一张图片正在发送，请稍候";
-        if (!owned(image)) return "图片数据无效，请重新生成";
-        AccessibilityNodeInfo root = chatRoot();
-        if (root == null) return "未找到当前 QQ 聊天，请先打开聊天";
-        try {
-            String actual = string(root.getPackageName());
-            // #region agent log
-            Log.i("MahouDebug", "assist window=" + actual + " target=" + target);
-            // #endregion
-            if (!isTarget(actual) || target != null && !target.isEmpty() && !target.equals(actual))
-                return "当前窗口不是要发送的 QQ 聊天";
-            String conversation = conversation(root);
-            if (conversation == null) return "无法确认当前会话，请打开 QQ 群聊或好友聊天后重试";
-            SendSession pending = new SendSession(actual, conversation);
-            session = pending;
-            report("working", "正在发送到“" + conversation + "”");
-            worker.execute(() -> prepare(pending, image));
-            main.postDelayed(advance, 250);
-            return null;
-        } finally { root.recycle(); }
+        return service.start(image, expectedChat, result);
     }
 
     static void cancel() {
         QqSendAccessibilityService service = instance;
-        if (service != null) service.finish("cancelled", "发送已停止", false);
+        if (service != null && service.session != null && !service.session.sendClicked) {
+            service.finish("cancelled", "发送已停止");
+        }
     }
 
     @Override protected void onServiceConnected() {
-        super.onServiceConnected();
         instance = this;
-        closed = false;
-        try { unregisterReceiver(beginRequest); } catch (RuntimeException ignored) {}
-        ContextCompat.registerReceiver(this, beginRequest, new IntentFilter(ACTION_BEGIN), ContextCompat.RECEIVER_NOT_EXPORTED);
-        // #region agent log
-        Log.i("MahouDebug", "assist connected pid=" + android.os.Process.myPid());
-        // #endregion
-        if (BuildConfig.DEBUG) {
-            AccessibilityServiceInfo info = getServiceInfo();
-            info.packageNames = new String[]{"com.tencent.mobileqq", "com.tencent.tim", "com.mahou.imeclient"};
-            setServiceInfo(info);
+        for (var entry : getSharedPreferences(STORE, MODE_PRIVATE).getAll().entrySet()) {
+            Uri uri = Uri.parse(entry.getKey());
+            long created = entry.getValue() instanceof Long ? (Long) entry.getValue() : 0L;
+            removeLater(uri, Math.max(0, KEEP_AFTER_SEND_MS - (System.currentTimeMillis() - created)));
         }
-        worker.execute(() -> {
-            // Only URIs previously created and recorded by this app can be removed.
-            for (String uri : getSharedPreferences(STORE, MODE_PRIVATE).getAll().keySet()) deleteMedia(Uri.parse(uri));
-        });
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (session == null) return;
-        main.removeCallbacks(advance);
-        main.postDelayed(advance, 120);
+        if (Build.VERSION.SDK_INT >= 29 && session != null && !main.hasCallbacks(advance)) main.post(advance);
     }
-    @Override public void onInterrupt() {
-        // #region agent log
-        Log.i("MahouDebug", "assist interrupt session=" + (session != null));
-        // #endregion
-    }
+
+    @Override public void onInterrupt() { cancel(); }
+
     @Override public void onDestroy() {
-        closed = true;
-        try { unregisterReceiver(beginRequest); } catch (RuntimeException ignored) {}
-        // #region agent log
-        Log.i("MahouDebug", "assist destroyed pid=" + android.os.Process.myPid());
-        // #endregion
-        finish("cancelled", "辅助发送已关闭", false);
-        instance = null;
-        main.removeCallbacksAndMessages(null);
+        if (session != null) finish("cancelled", session.sendClicked ? "已点 QQ 发送，请查看当前聊天" : "QQ 辅助发送已关闭");
+        if (instance == this) instance = null;
+        main.removeCallbacks(advance);
         worker.shutdown();
         super.onDestroy();
     }
 
-    private void prepare(SendSession pending, File source) {
-        Uri media = null;
+    private String start(RenderParams image, ChatTarget expectedChat, SendResult result) {
+        if (session != null) return "上一张图片正在发送，请稍候";
+        AccessibilityNodeInfo chat = foreground();
+        boolean fromEditor = expectedChat != null;
+        if (fromEditor) {
+            if (chat == null || !getPackageName().contentEquals(chat.getPackageName())) return "请在台词编辑页发送";
+        } else if (!isChat(chat)) return "请打开要发图的 QQ 聊天";
+        SendSession pending = new SendSession(fromEditor ? expectedChat : new ChatTarget(chat), image, result);
+        session = pending;
+        if (fromEditor) pending.stage = Stage.RETURN_FROM_EDITOR;
+        else prepareInChat(pending, chat);
+        main.postDelayed(advance, 75L);
+        return null;
+    }
+
+    private void prepareInChat(SendSession current, AccessibilityNodeInfo chat) {
+        current.previousImage = latestOutgoingImage(chat);
+        current.stage = Stage.PREPARING;
+        worker.execute(() -> prepare(current));
+    }
+
+    private void prepare(SendSession pending) {
+        Bitmap bitmap = null;
+        Uri uri = null;
         try {
-            if (closed || session != pending) return;
+            bitmap = StickerRenderer.render(getApplicationContext(), pending.image);
+            if (session != pending) return;
             ContentValues values = new ContentValues();
-            values.put(MediaStore.Images.Media.DISPLAY_NAME, pending.filename);
-            values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-            values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/" + pending.album + "/");
-            values.put(MediaStore.Images.Media.IS_PENDING, 1);
-            media = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-            if (media == null) throw new java.io.IOException();
-            getSharedPreferences(STORE, MODE_PRIVATE).edit().putLong(media.toString(), System.currentTimeMillis()).commit();
-            try (FileInputStream input = new FileInputStream(source); OutputStream output = getContentResolver().openOutputStream(media)) {
-                if (output == null) throw new java.io.IOException();
-                byte[] buffer = new byte[16384];
-                for (int n; (n = input.read(buffer)) != -1;) output.write(buffer, 0, n);
+            values.put(Media.DISPLAY_NAME, pending.album + ".png");
+            values.put(Media.MIME_TYPE, "image/png");
+            values.put(Media.RELATIVE_PATH, "Pictures/" + pending.album + "/");
+            values.put(Media.DATE_TAKEN, System.currentTimeMillis());
+            values.put(Media.IS_PENDING, 1);
+            uri = getContentResolver().insert(Media.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new IOException("insert");
+            if (!getSharedPreferences(STORE, MODE_PRIVATE).edit().putLong(uri.toString(), System.currentTimeMillis()).commit()) {
+                throw new IOException("record");
             }
-            values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0);
-            getContentResolver().update(media, values, null, null);
-            Uri complete = media;
+            try (OutputStream output = getContentResolver().openOutputStream(uri)) {
+                if (output == null || !bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) throw new IOException("write");
+            }
+            if (session != pending) return;
+            values.clear();
+            values.put(Media.IS_PENDING, 0);
+            if (getContentResolver().update(uri, values, null, null) != 1) throw new IOException("publish");
+            pending.media = uri;
+            if (session != pending) return;
+            uri = null;
             main.post(() -> {
-                if (closed || session != pending) { worker.execute(() -> deleteMedia(complete)); return; }
-                pending.media = complete;
+                if (session != pending) return;
+                mark(pending, "image_ready");
                 pending.stage = Stage.OPEN_ALBUM;
                 step();
             });
         } catch (Exception | OutOfMemoryError error) {
-            if (media != null) deleteMedia(media);
-            main.post(() -> { if (session == pending) finish("error", "无法准备发送图片，请检查存储空间", false); });
+            main.post(() -> {
+                if (session == pending) finish("error", "未能生成发送图片，请重试");
+            });
+        } finally {
+            if (bitmap != null) bitmap.recycle();
+            if (uri != null) removeMedia(uri);
         }
     }
 
     private void step() {
         main.removeCallbacks(advance);
         SendSession current = session;
-        if (current == null || closed) return;
-        try {
-            if (!advanceSession(current)) return;
-        } catch (RuntimeException error) {
-            // #region agent log
-            Log.i("MahouDebug", "assist step-error=" + error.getClass().getSimpleName());
-            // #endregion
-            finish("error", "这一次发送已停止，辅助发送仍开着", false);
+        if (current == null) return;
+        if (SystemClock.elapsedRealtime() - current.started >= 10_000L) {
+            finish("error", current.sendClicked ? "已点 QQ 发送，请在当前聊天核对图片" : "没有找到本次图片，发送已停止");
             return;
         }
-        if (session == current && !closed) main.postDelayed(advance, 250);
-    }
-
-    private boolean advanceSession(SendSession current) {
-        if (SystemClock.elapsedRealtime() > current.deadline) {
-            finish("error", current.sendClicked ? "已点 QQ 发送，请查看聊天结果；没有重复发送" : "当前 QQ 页面未能识别，已停止，没有发送", current.sendClicked);
-            return false;
+        try {
+            if (SystemClock.elapsedRealtime() >= current.earliestAction) advance(current);
+        } catch (RuntimeException error) {
+            finish("error", current.sendClicked ? "已点 QQ 发送，请查看当前聊天" : "QQ 界面已变化，发送已停止");
         }
-        AccessibilityNodeInfo root = chatRoot();
-        try {
-            if (root == null) return true;
-            String pkg = string(root.getPackageName());
-            boolean inChatApp = current.target.equals(pkg);
-            if (hasLabel(root, "选择联系人", "选择好友", "选择会话", "发送给", "选择群聊")) {
-                finish("error", "出现会话选择页面，已停止发送", false); return false;
-            }
-            if (current.stage == Stage.PREPARING || SystemClock.elapsedRealtime() < current.nextAction) return true;
-            if (current.logged != current.stage) {
-                current.logged = current.stage;
-                // #region agent log
-                Log.i("MahouDebug", "assist stage=" + current.stage + " pkg=" + pkg);
-                // #endregion
-            }
-            String chat = inChatApp ? conversation(root) : null;
-            if (differentChat(current.conversation, chat)) {
-                finish("cancelled", "聊天对象已变化，已停止发送", current.sendClicked); return false;
-            }
-            if (!inChatApp && current.stage == Stage.OPEN_ALBUM) return true;
-            switch (current.stage) {
-                case OPEN_ALBUM:
-                    if (chat == null) break;
-                    AccessibilityNodeInfo photo = action(root, true, "图片", "相册", "照片", "发送图片", "打开相册");
-                    if (photo != null) {
-                        if (press(photo)) current.stage = Stage.OPEN_FOLDERS;
-                    } else if (current.moreClicks < 1) {
-                        AccessibilityNodeInfo more = action(root, true, "更多", "更多功能", "加号");
-                        if (more != null && press(more)) current.moreClicks++;
-                    }
-                    break;
-                case OPEN_FOLDERS:
-                    if (hasLabel(root, current.album)) { current.stage = Stage.FIND_ALBUM; break; }
-                    AccessibilityNodeInfo albums = action(root, false, "所有照片", "全部照片", "最近照片", "图片和视频", "最近项目", "相机胶卷", "所有图片", "相册");
-                    if (albums != null && press(albums)) current.stage = Stage.FIND_ALBUM;
-                    break;
-                case FIND_ALBUM:
-                    AccessibilityNodeInfo folder = albumNode(root, current.album);
-                    if (folder != null && press(folder)) { current.stage = Stage.SELECT_IMAGE; break; }
-                    if (current.folderScrolls < 3) {
-                        AccessibilityNodeInfo scroll = unique(root, node -> node.isScrollable());
-                        if (scroll != null) {
-                            boolean moved = scroll.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
-                            scroll.recycle();
-                            if (moved) current.folderScrolls++;
-                            else current.folderScrolls = 3;
-                        }
-                    }
-                    break;
-                case SELECT_IMAGE:
-                    if (!hasLabel(root, current.album)) break;
-                    AccessibilityNodeInfo checkbox = imageChoice(root, current.filename);
-                    if (checkbox != null && press(checkbox)) current.stage = Stage.VERIFY_SELECTION;
-                    break;
-                case VERIFY_SELECTION:
-                    if (!hasLabel(root, current.album)) break;
-                    AccessibilityNodeInfo send = unique(root, node -> label(node).matches("发送\\s*[（(]\\s*1\\s*[)）]"));
-                    if (send != null) {
-                        // Advance before the irreversible click; no callback or timeout can send twice.
-                        current.stage = Stage.WAIT_RETURN;
-                        current.sendClicked = press(send);
-                        if (!current.sendClicked) finish("error", "QQ 发送按钮未响应，没有重试", false);
-                    }
-                    break;
-                case WAIT_RETURN:
-                    if (inChatApp && chat != null && !differentChat(current.conversation, chat))
-                        finish("submitted", "已在“" + chat + "”点击 QQ 发送", true);
-                    break;
-                default: break;
-            }
-            current.nextAction = SystemClock.elapsedRealtime() + 350;
-            return true;
-        } finally { if (root != null) root.recycle(); }
+        if (session == current) main.postDelayed(advance, 75L);
     }
 
-    private static boolean differentChat(String expected, String seen) {
-        return seen != null && expected != null && !seen.equals(expected)
-                && !"当前聊天".equals(seen) && !"当前聊天".equals(expected);
-    }
-
-    private AccessibilityNodeInfo chatRoot() {
-        List<AccessibilityWindowInfo> windows = getWindows();
-        AccessibilityNodeInfo chosen = null;
-        boolean chosenHasInput = false;
-        try {
-            for (AccessibilityWindowInfo window : windows) {
-                if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
-                AccessibilityNodeInfo root = window.getRoot();
-                if (root == null) continue;
-                if (!isTarget(string(root.getPackageName()))) { root.recycle(); continue; }
-                AccessibilityNodeInfo edit = findEditable(root);
-                boolean hasInput = edit != null;
-                if (edit != null) edit.recycle();
-                if (chosen == null || (hasInput && !chosenHasInput) || (hasInput == chosenHasInput && window.getLayer() > 0 && !chosenHasInput)) {
-                    if (chosen != null && chosen != root) chosen.recycle();
-                    chosen = AccessibilityNodeInfo.obtain(root);
-                    chosenHasInput = hasInput;
+    private void advance(SendSession current) {
+        AccessibilityNodeInfo root = foreground();
+        if (current.stage == Stage.RETURN_FROM_EDITOR) {
+            if (current.chat.matches(root)) prepareInChat(current, root);
+            else if (SystemClock.elapsedRealtime() - current.started > EDITOR_RETURN_MS
+                    || isChat(root) || (root != null && !getPackageName().contentEquals(root.getPackageName())
+                    && !QQ.contentEquals(root.getPackageName()))) {
+                finish("cancelled", "未能返回原聊天，图片未发送");
+            }
+            return;
+        }
+        if (root == null) return;
+        if (!QQ.contentEquals(root.getPackageName())) {
+            mark(current, "left_qq_" + root.getPackageName());
+            finish("cancelled", "已离开原聊天，发送已停止");
+            return;
+        }
+        if (isRecipientPicker(root)) {
+            finish("cancelled", "出现了选择会话页面，发送已停止");
+            return;
+        }
+        boolean originalChat = current.chat.matches(root);
+        if (isChat(root) && !originalChat) {
+            mark(current, "chat_changed_window=" + root.getWindowId());
+            finish("cancelled", "聊天已切换，发送已停止");
+            return;
+        }
+        // QQ can temporarily omit the editor while it lays out the resized chat.
+        if (current.stage == Stage.PREPARING) return;
+        if (current.stage == Stage.OPEN_ALBUM) {
+            if (!originalChat) {
+                if (root.getWindowId() != current.chat.window) finish("cancelled", "已离开原聊天，发送已停止");
+            } else if (!isKeyboardVisible()) {
+                AccessibilityNodeInfo album = albumButton(root);
+                if (album != null && click(album)) move(current, Stage.OPEN_FOLDERS);
+            }
+            return;
+        }
+        if (current.stage == Stage.RETURN) {
+            if (originalChat) {
+                AccessibilityNodeInfo latest = latestOutgoingImage(root);
+                if (latest != null && !latest.equals(current.previousImage)) {
+                    mark(current, "image_in_chat");
+                    finish("submitted", "已发到当前聊天");
                 }
-                root.recycle();
             }
-        } finally {
-            for (AccessibilityWindowInfo window : windows) window.recycle();
+            return;
         }
-        if (chosen != null) return chosen;
-        AccessibilityNodeInfo active = getRootInActiveWindow();
-        if (active != null && isTarget(string(active.getPackageName()))) return active;
-        if (active != null) active.recycle();
-        return null;
+        if (originalChat) {
+            if (current.albumWindow != -1) finish("cancelled", "已退出 QQ 相册，发送已停止");
+            return;
+        }
+        AccessibilityNodeInfo title = view(root, "xsd");
+        AccessibilityNodeInfo send = view(root, "xs7");
+        if (root.getWindowId() == current.chat.window || title == null || send == null) {
+            if (current.albumWindow != -1) finish("cancelled", "QQ 相册已变化，发送已停止");
+            return;
+        }
+        if (current.albumWindow == -1) current.albumWindow = root.getWindowId();
+        if (root.getWindowId() != current.albumWindow) {
+            finish("cancelled", "QQ 相册已切换，发送已停止");
+            return;
+        }
+        switch (current.stage) {
+            case OPEN_FOLDERS:
+                AccessibilityNodeInfo dropdown = view(root, "xs8");
+                if (description(dropdown).endsWith("已收起") && click(dropdown)) move(current, Stage.CHOOSE_FOLDER);
+                break;
+            case CHOOSE_FOLDER:
+                chooseFolder(current, root);
+                break;
+            case SELECT_IMAGE:
+                if (!current.album.equals(text(title)) || send.isEnabled()) return;
+                AccessibilityNodeInfo checkbox = photoCheckbox(root);
+                if (checkbox != null && !checkbox.isChecked() && click(checkbox.getParent())) move(current, Stage.SEND);
+                break;
+            case SEND:
+                if (!current.album.equals(text(title)) || !text(send).matches("发送\\s*[（(]\\s*1\\s*[)）]")) return;
+                AccessibilityNodeInfo checked = photoCheckbox(root);
+                if (checked == null || !checked.isChecked()) return;
+                move(current, Stage.RETURN);
+                current.sendClicked = click(send);
+                if (current.sendClicked) mark(current, "qq_send_clicked");
+                else finish("error", "QQ 的发送按钮未响应");
+                break;
+            default:
+                break;
+        }
     }
 
-    private boolean owned(File image) {
-        if (image == null || !image.isFile()) return false;
-        try {
-            String path = image.getCanonicalPath();
-            return path.startsWith(getCacheDir().getCanonicalPath()) || path.startsWith(getFilesDir().getCanonicalPath());
-        } catch (java.io.IOException error) { return false; }
+    private void chooseFolder(SendSession current, AccessibilityNodeInfo root) {
+        if (!description(view(root, "xs8")).endsWith("已展开")) return;
+        AccessibilityNodeInfo folder = firstView(root, "album_item_title", node -> current.album.equals(text(node)));
+        if (folder == null) {
+            if (current.folderScrolls < 3) {
+                AccessibilityNodeInfo scroll = unique(root, AccessibilityNodeInfo::isScrollable);
+                if (scroll != null && scroll.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) current.folderScrolls++;
+            }
+            return;
+        }
+        AccessibilityNodeInfo row = folder.getParent();
+        if (row == null || !text(view(row, "mmy")).matches("[（(]\\s*1\\s*[)）]")) {
+            finish("error", "临时相册中的图片数量不正确，发送已停止");
+            return;
+        }
+        for (int depth = 0; row != null && !row.isClickable() && depth < 3; depth++) row = row.getParent();
+        if (click(row)) move(current, Stage.SELECT_IMAGE);
     }
 
-    private interface Match { boolean test(AccessibilityNodeInfo node); }
-    private List<AccessibilityNodeInfo> find(AccessibilityNodeInfo root, Match match) {
-        List<AccessibilityNodeInfo> found = new ArrayList<>();
-        visit(root, match, found, 0, new int[]{0});
-        return found;
-    }
-    private void visit(AccessibilityNodeInfo node, Match match, List<AccessibilityNodeInfo> result, int depth, int[] count) {
-        visit(node, match, result, depth, count, true);
-    }
-    private void visit(AccessibilityNodeInfo node, Match match, List<AccessibilityNodeInfo> result, int depth, int[] count, boolean requireVisible) {
-        if (node == null || depth > 35 || ++count[0] > 1500) return;
-        if ((!requireVisible || node.isVisibleToUser()) && match.test(node)) result.add(AccessibilityNodeInfo.obtain(node));
-        for (int i = 0; i < node.getChildCount(); i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) { visit(child, match, result, depth + 1, count, requireVisible); child.recycle(); }
+    private AccessibilityNodeInfo foreground() {
+        for (AccessibilityWindowInfo window : getWindows()) {
+            if (window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) return window.getRoot();
         }
+        return getRootInActiveWindow();
     }
-    private AccessibilityNodeInfo findEditable(AccessibilityNodeInfo root) {
-        List<AccessibilityNodeInfo> found = new ArrayList<>();
-        visit(root, node -> node.isEditable() && !node.isPassword(), found, 0, new int[]{0}, false);
-        if (found.isEmpty()) return null;
-        for (int i = 1; i < found.size(); i++) found.get(i).recycle();
-        return found.get(0);
-    }
-    private AccessibilityNodeInfo unique(AccessibilityNodeInfo root, Match match) {
-        List<AccessibilityNodeInfo> nodes = find(root, match);
-        if (nodes.size() == 1) return nodes.get(0);
-        for (AccessibilityNodeInfo node : nodes) node.recycle();
-        return null;
-    }
-    private boolean hasLabel(AccessibilityNodeInfo root, String... labels) {
-        List<AccessibilityNodeInfo> nodes = find(root, node -> matches(label(node), labels));
-        boolean result = !nodes.isEmpty();
-        for (AccessibilityNodeInfo node : nodes) node.recycle();
-        return result;
-    }
-    private static boolean matches(String actual, String... labels) {
-        for (String label : labels) if (actual.equals(label)) return true;
+
+    private boolean isKeyboardVisible() {
+        for (AccessibilityWindowInfo window : getWindows()) {
+            if (window.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return true;
+        }
         return false;
     }
-    private AccessibilityNodeInfo action(AccessibilityNodeInfo root, boolean lower, String... labels) {
-        Rect window = new Rect(); root.getBoundsInScreen(window);
-        List<AccessibilityNodeInfo> nodes = find(root, node -> {
-            Rect bounds = new Rect(); node.getBoundsInScreen(bounds);
-            return node.isEnabled() && matches(label(node), labels)
-                    && (!lower || bounds.centerY() > window.top + window.height() / 2);
-        });
-        return prefer(nodes, true);
+
+    private static boolean isChat(AccessibilityNodeInfo root) {
+        if (root == null || !QQ.contentEquals(root.getPackageName())) return false;
+        AccessibilityNodeInfo input = view(root, "input");
+        return input != null && input.isEditable() && !input.isPassword() && !text(view(root, "3xa")).isEmpty();
     }
-    private AccessibilityNodeInfo albumNode(AccessibilityNodeInfo root, String album) {
-        return prefer(find(root, node -> label(node).equals(album) || label(node).matches(java.util.regex.Pattern.quote(album) + "\\s*[（(]?1[)）]?")), true);
+
+    private static AccessibilityNodeInfo albumButton(AccessibilityNodeInfo root) {
+        return unique(root, node -> node.isClickable() && "相册".equals(description(node)));
     }
-    private AccessibilityNodeInfo imageChoice(AccessibilityNodeInfo root, String filename) {
-        List<AccessibilityNodeInfo> named = find(root, node -> label(node).contains(filename));
-        if (!named.isEmpty()) return prefer(named, true);
-        List<AccessibilityNodeInfo> boxes = find(root, node -> node.isCheckable() && !node.isChecked()
-                && !label(node).contains("原图") && !label(node).contains("全选"));
-        // A folder with several photos is not this generated image. Only a single choice is safe.
-        if (boxes.size() == 1) return boxes.get(0);
-        // #region agent log
-        Log.i("MahouDebug", "assist choices=" + boxes.size());
-        // #endregion
-        for (AccessibilityNodeInfo node : boxes) node.recycle();
+
+    private static AccessibilityNodeInfo photoCheckbox(AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo photo = null;
+        for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByViewId(ID + "xro")) {
+            if (!node.isVisibleToUser()) continue;
+            if (photo != null || !description(node).startsWith("照片")) return null;
+            photo = node;
+        }
+        return unique(photo, AccessibilityNodeInfo::isCheckable);
+    }
+
+    private static AccessibilityNodeInfo latestOutgoingImage(AccessibilityNodeInfo root) {
+        Rect window = new Rect();
+        root.getBoundsInScreen(window);
+        Rect bounds = new Rect();
+        AccessibilityNodeInfo latest = null;
+        int bottom = 0;
+        for (AccessibilityNodeInfo image : root.findAccessibilityNodeInfosByViewId(ID + "mku")) {
+            image.getBoundsInScreen(bounds);
+            if (image.isVisibleToUser() && "图片".equals(description(image))
+                    && bounds.right > window.right - window.width() / 5 && bounds.bottom > bottom) {
+                latest = image;
+                bottom = bounds.bottom;
+            }
+        }
+        return latest;
+    }
+
+    private static boolean isRecipientPicker(AccessibilityNodeInfo root) {
+        if (isChat(root)) return false;
+        return !find(root, node -> {
+            switch (text(node)) {
+                case "选择联系人": case "选择好友": case "选择会话": case "选择群聊": case "发送给": return true;
+                default: return false;
+            }
+        }, 1).isEmpty();
+    }
+
+    private static AccessibilityNodeInfo view(AccessibilityNodeInfo root, String id) {
+        return firstView(root, id, node -> true);
+    }
+
+    private static AccessibilityNodeInfo firstView(AccessibilityNodeInfo root, String id, Predicate<AccessibilityNodeInfo> filter) {
+        for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByViewId(ID + id)) {
+            if (node.isVisibleToUser() && filter.test(node)) return node;
+        }
         return null;
     }
-    private AccessibilityNodeInfo prefer(List<AccessibilityNodeInfo> nodes, boolean lower) {
-        AccessibilityNodeInfo best = null;
-        int bestScore = Integer.MIN_VALUE;
-        for (AccessibilityNodeInfo node : nodes) {
-            Rect bounds = new Rect(); node.getBoundsInScreen(bounds);
-            int score = (node.isClickable() ? 100000 : 0) + bounds.width() * bounds.height() + (lower ? bounds.centerY() : 0);
-            if (best == null || score > bestScore) {
-                if (best != null) best.recycle();
-                best = node;
-                bestScore = score;
-            } else node.recycle();
-        }
-        return best;
-    }
-    private String conversation(AccessibilityNodeInfo root) {
-        AccessibilityNodeInfo input = findEditable(root);
-        if (input == null) return null;
-        input.recycle();
-        Rect bounds = new Rect(); root.getBoundsInScreen(bounds);
-        List<AccessibilityNodeInfo> titles = find(root, node -> {
-            String text = string(node.getText()).trim();
-            if (text.isEmpty() || text.length() > 120 || banner(text)) return false;
-            Rect rect = new Rect(); node.getBoundsInScreen(rect);
-            return rect.centerY() < bounds.top + dp(150)
-                    && rect.centerX() > bounds.left + dp(36) && rect.centerX() < bounds.right - dp(36)
-                    && rect.width() > dp(48);
-        });
-        AccessibilityNodeInfo best = null;
-        int bestTop = Integer.MAX_VALUE;
-        boolean bestIsTitle = false;
-        for (AccessibilityNodeInfo title : titles) {
-            Rect rect = new Rect(); title.getBoundsInScreen(rect);
-            boolean titleId = string(title.getViewIdResourceName()).contains("title");
-            if (best == null || (titleId && !bestIsTitle) || (titleId == bestIsTitle && rect.top < bestTop)) {
-                if (best != null) best.recycle();
-                best = title;
-                bestTop = rect.top;
-                bestIsTitle = titleId;
-            } else title.recycle();
-        }
-        if (best == null) return "当前聊天";
-        String result = string(best.getText()).trim();
-        best.recycle();
-        return result.isEmpty() ? "当前聊天" : result;
+
+    private static AccessibilityNodeInfo unique(AccessibilityNodeInfo root, Predicate<AccessibilityNodeInfo> match) {
+        List<AccessibilityNodeInfo> nodes = find(root, match, 2);
+        return nodes.size() == 1 ? nodes.get(0) : null;
     }
 
-    private static boolean banner(String text) {
-        if (matches(text, "QQ", "TIM", "消息", "联系人", "搜索", "返回", "群聊", "完成", "发送")) return true;
-        if (text.matches("[0-9:： .%]+")) return true;
-        return text.contains("群待办") || text.contains("公告") || text.contains("投票") || text.contains("|");
+    private static List<AccessibilityNodeInfo> find(AccessibilityNodeInfo root, Predicate<AccessibilityNodeInfo> match, int limit) {
+        List<AccessibilityNodeInfo> found = new java.util.ArrayList<>(limit);
+        collect(root, match, limit, found, 0);
+        return found;
     }
-    private static String label(AccessibilityNodeInfo node) {
-        String text = string(node.getText()).trim();
-        return text.isEmpty() ? string(node.getContentDescription()).trim() : text;
+
+    private static void collect(AccessibilityNodeInfo node, Predicate<AccessibilityNodeInfo> match, int limit,
+                                List<AccessibilityNodeInfo> found, int depth) {
+        if (node == null || !node.isVisibleToUser() || depth > 36 || found.size() >= limit) return;
+        if (match.test(node)) found.add(node);
+        for (int i = 0; i < node.getChildCount() && found.size() < limit; i++) collect(node.getChild(i), match, limit, found, depth + 1);
     }
-    private static String string(CharSequence value) { return value == null ? "" : value.toString(); }
-    private boolean press(AccessibilityNodeInfo node) {
-        Rect rect = new Rect();
-        node.getBoundsInScreen(rect);
-        if (click(node)) return true;
-        if (Build.VERSION.SDK_INT < 24 || rect.width() < 8 || rect.height() < 8) return false;
-        Path path = new Path();
-        path.moveTo(rect.centerX(), rect.centerY());
-        GestureDescription gesture = new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(path, 0, 60)).build();
-        boolean sent = dispatchGesture(gesture, null, null);
-        // #region agent log
-        Log.i("MahouDebug", "assist gesture=" + sent);
-        // #endregion
-        return sent;
-    }
+
+    private static String text(AccessibilityNodeInfo node) { return node == null || node.getText() == null ? "" : node.getText().toString(); }
+    private static String description(AccessibilityNodeInfo node) { return node == null || node.getContentDescription() == null ? "" : node.getContentDescription().toString(); }
+
     private static boolean click(AccessibilityNodeInfo node) {
-        AccessibilityNodeInfo current = node;
-        try {
-            for (int i = 0; i < 4 && current != null; i++) {
-                if (current.isEnabled() && current.isClickable()) return current.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                AccessibilityNodeInfo parent = current.getParent(); current.recycle(); current = parent;
-            }
-            return false;
-        } finally { if (current != null) current.recycle(); }
+        return node != null && node.isVisibleToUser() && node.isEnabled() && node.isClickable()
+                && QQ.contentEquals(node.getPackageName()) && node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
     }
-    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 
-    private void finish(String state, String message, boolean sent) {
-        SendSession old = session;
-        if (old == null) return;
+    private static void move(SendSession current, Stage stage) {
+        current.stage = stage;
+        current.earliestAction = SystemClock.elapsedRealtime() + 65L;
+        if (stage != Stage.RETURN) mark(current, "stage_" + stage.name());
+    }
+
+    private void finish(String state, String message) {
+        SendSession current = session;
         session = null;
         main.removeCallbacks(advance);
-        // #region agent log
-        Log.i("MahouDebug", "assist finish state=" + state + " sent=" + sent);
-        // #endregion
-        report(state, message);
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-        if (old.media != null) {
-            Uri media = old.media;
-            if (sent && !closed) main.postDelayed(() -> worker.execute(() -> deleteMedia(media)), 120000);
-            else worker.execute(() -> deleteMedia(media));
-        }
+        mark(current, state);
+        if (current.sendClicked && !"submitted".equals(state)) {
+            current.result.finished("check", "已点 QQ 发送，请在当前聊天核对图片");
+        } else current.result.finished(state, message);
+        if (current.media != null) removeLater(current.media, current.sendClicked ? KEEP_AFTER_SEND_MS : 0L);
     }
-    private void report(String state, String message) {
-        try {
-            String value = new JSONObject().put("state", state).put("message", message).toString();
-            sendBroadcast(new Intent(ACTION_RESULT).setPackage(getPackageName()).putExtra("result", value));
-        } catch (Exception ignored) {}
+
+    private static void mark(SendSession current, String step) {
+        if (BuildConfig.DEBUG) Log.i("MahouQqSend", step + " elapsed_ms=" + (SystemClock.elapsedRealtime() - current.started));
     }
-    private void deleteMedia(Uri uri) {
+
+    private void removeLater(Uri uri, long delay) {
+        worker.schedule(() -> removeMedia(uri), delay, TimeUnit.MILLISECONDS);
+    }
+
+    private void removeMedia(Uri uri) {
         if (!"content".equals(uri.getScheme()) || !"media".equals(uri.getAuthority())) return;
         try {
             getContentResolver().delete(uri, null, null);
-            getSharedPreferences(STORE, MODE_PRIVATE).edit().remove(uri.toString()).apply();
-        } catch (Exception ignored) {}
+        } catch (SecurityException error) {
+            // A MediaStore row can disappear before its scheduled cleanup runs.
+            try (Cursor row = getContentResolver().query(uri, new String[]{Media._ID}, null, null, null)) {
+                if (row == null || row.moveToFirst()) return;
+            } catch (RuntimeException queryError) {
+                Log.w("MahouQqSend", "Could not check the temporary image", queryError);
+                return;
+            }
+        } catch (RuntimeException error) {
+            Log.w("MahouQqSend", "Temporary image cleanup will be retried", error);
+            return;
+        }
+        getSharedPreferences(STORE, MODE_PRIVATE).edit().remove(uri.toString()).apply();
     }
 }

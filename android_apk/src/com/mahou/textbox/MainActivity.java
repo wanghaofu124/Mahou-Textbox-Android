@@ -641,7 +641,7 @@ public class MainActivity extends ComponentActivity {
     public class AndroidBridge {
         @JavascriptInterface public String getInputMethodStatus() { return InputMethodSupport.status(MainActivity.this); }
         @JavascriptInterface public String getDirectSendStatus() { return QqSendAccessibilityService.status(MainActivity.this); }
-        @JavascriptInterface public void openDirectSendSettings() { runOnUiThread(() -> Toast.makeText(MainActivity.this, "辅助发送已停用", Toast.LENGTH_SHORT).show()); }
+        @JavascriptInterface public void openDirectSendSettings() { runOnUiThread(() -> QqSendAccessibilityService.openSettings(MainActivity.this)); }
         @JavascriptInterface public void openInputMethodSettings() { runOnUiThread(() -> prepareKeyboardAction("settings")); }
         @JavascriptInterface public void showInputMethodPicker() { runOnUiThread(() -> prepareKeyboardAction("picker")); }
         @JavascriptInterface public void useImageMode() {

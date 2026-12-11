@@ -191,9 +191,10 @@
       <div class="settings-content">
         <div class="settings-field"><label>界面配色</label><div class="segmented" role="group" aria-label="界面配色">${UI_THEME_PRESETS.map((item) => `<button type="button" data-theme-key="${item.key}">${item.label}</button>`).join("")}</div></div>
         <div class="settings-field"><label for="exportSizeSetting">QQ 图片尺寸</label><select id="exportSizeSetting">${QQ_EXPORT_PRESETS.map((item) => `<option value="${item.key}">${item.label} · ${item.width} px</option>`).join("")}</select></div>
-        <div class="settings-field"><label for="textKeyboardSetting">文字编辑键盘</label><select id="textKeyboardSetting"><option value="system">使用手机原键盘</option><option value="builtin">使用魔裁内置键盘</option></select><small class="settings-help">使用手机原键盘时，完成编辑后系统可能要求选回魔裁；内置键盘可留在当前输入法流程。语音由手机识别服务处理，部分手机可能需要联网；麦克风权限只会在点语音按钮时请求。</small></div>
+        <div class="settings-field"><label for="textKeyboardSetting">文字编辑键盘</label><select id="textKeyboardSetting"><option value="system">优先使用手机原键盘</option><option value="builtin">使用魔裁内置键盘</option></select></div>
         <div class="settings-field" data-opacity-field><label for="popupOpacitySetting">内容透明度</label><div class="settings-range"><input id="popupOpacitySetting" type="range" min="70" max="100" step="1" aria-label="内容透明度" /><output id="popupOpacityValue">100%</output></div></div>
         <button type="button" class="settings-link" data-settings-assets><i data-lucide="library"></i>素材管理</button>
+        ${document.getElementById("modeImeButton") && typeof window.AndroidBridge?.openDirectSendSettings === "function" ? '<button type="button" class="settings-link" data-settings-direct-send><i data-lucide="send"></i><span>QQ 辅助发送</span></button>' : ""}
         <button type="button" class="settings-link" data-settings-about><i data-lucide="info"></i>关于与隐私</button>
       </div>`;
     document.body.appendChild(sheet);
@@ -209,6 +210,7 @@
       window.AndroidBridge?.setPopupOpacity?.(value);
     });
     sheet.querySelector("[data-settings-assets]").addEventListener("click", openAssetManager);
+    sheet.querySelector("[data-settings-direct-send]")?.addEventListener("click", () => window.AndroidBridge.openDirectSendSettings());
     sheet.querySelector("[data-settings-about]").addEventListener("click", openAboutModal);
     icons();
     return sheet;
@@ -219,6 +221,11 @@
     sheet.querySelectorAll("[data-theme-key]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.themeKey === loadUiThemeKey())));
     sheet.querySelector("#exportSizeSetting").value = loadQqExportSizeKey();
     sheet.querySelector("#textKeyboardSetting").value = loadTextKeyboardMode();
+    const directSend = sheet.querySelector("[data-settings-direct-send] span");
+    if (directSend) {
+      const status = JSON.parse(window.AndroidBridge.getDirectSendStatus());
+      directSend.textContent = status.enabled ? "QQ 辅助发送 · 已开启" : "QQ 辅助发送 · 未开启";
+    }
     const hasOpacity = typeof window.AndroidBridge?.setPopupOpacity === "function";
     sheet.querySelector("[data-opacity-field]").hidden = !hasOpacity;
     const value = hasOpacity && typeof window.AndroidBridge.getPopupOpacity === "function" ? Number(window.AndroidBridge.getPopupOpacity()) : 100;

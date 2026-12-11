@@ -5,15 +5,17 @@
   let keyboard = null;
 
   document.getElementById("finishImeEditor").addEventListener("click", () => {
+    keyboard?.flush();
     finishInput();
     window.AndroidBridge?.finishImeEditing?.();
   });
   const sendButton = document.getElementById("sendImeEditor");
+  window.resetEditorSend = () => { sendButton.disabled = false; };
   sendButton.addEventListener("click", () => {
+    keyboard?.flush();
     finishInput();
-    const accepted = window.AndroidBridge?.sendImeEditingToQQ?.();
-    if (accepted) sendButton.disabled = true;
-    else showAppNotice("请从 QQ 或 TIM 聊天中使用“发到 QQ”");
+    sendButton.disabled = true;
+    window.AndroidBridge.sendImeEditingToQQ();
   });
   function leaveEditor() {
     finishInput();
@@ -87,5 +89,4 @@
     });
   };
 
-  requestAnimationFrame(() => window.initializeImeEditor());
 })();

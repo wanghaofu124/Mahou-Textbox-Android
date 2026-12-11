@@ -45,6 +45,7 @@ import java.util.concurrent.Executors;
 
 public class MahouInputMethodService extends InputMethodService {
     private static MahouInputMethodService active;
+    private static boolean captionEditorOpen;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private static final long OFFER_KEEP_MS = 90_000L;
@@ -57,7 +58,8 @@ public class MahouInputMethodService extends InputMethodService {
     private int webViewRecoveryCount;
     private int healthCheckGeneration;
     private boolean imePageReady;
-    private boolean destroyed, inputActive, exportBusy, switchingKeyboard;
+    private boolean destroyed, inputActive, exportBusy, switchingKeyboard, directSending;
+    private boolean directSendSupported;
     private final Runnable sweepAlbum = () -> { if (!exportBusy) worker.execute(this::sweep); };
     private String captionEditorTarget = "";
     private volatile boolean pendingCaptionSend;
@@ -77,7 +79,7 @@ public class MahouInputMethodService extends InputMethodService {
             }
             pendingCaptionSend = false;
             captionSendWaits = 0;
-            evaluate("window.sendCurrentImageToQQ&&window.sendCurrentImageToQQ();");
+            sendNative();
         }
     };
     private final BroadcastReceiver changes = new BroadcastReceiver() {
@@ -281,12 +283,29 @@ public class MahouInputMethodService extends InputMethodService {
 
     @Override public void onStartInput(EditorInfo info, boolean restarting) {
         super.onStartInput(info, restarting);
+        refreshDirectSendSupported(info);
         inputActive = true;
+        if (isCaptionInput(info)) requestHideSelf(0);
         deliverTarget();
+    }
+
+    private void refreshDirectSendSupported(EditorInfo info) {
+        directSendSupported = info != null
+                && QqSendAccessibilityService.QQ.equals(info.packageName)
+                && QqSendAccessibilityService.isAvailable(this);
+    }
+
+    private boolean isCaptionInput(EditorInfo info) {
+        return captionEditorOpen && info != null && getPackageName().equals(info.packageName);
+    }
+
+    @Override public boolean onEvaluateInputViewShown() {
+        return super.onEvaluateInputViewShown() && !isCaptionInput(getCurrentInputEditorInfo());
     }
 
     @Override public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
+        refreshDirectSendSupported(info);
         inputActive = true;
         ImeReturnChip.hide(this);
         ImeReturnNotifier.hide(this);
@@ -298,12 +317,14 @@ public class MahouInputMethodService extends InputMethodService {
 
     @Override public void onFinishInput() {
         inputActive = false;
+        directSendSupported = false;
         evaluate("window.onInputEnded&&window.onInputEnded();");
         super.onFinishInput();
     }
 
     @Override public void onDestroy() {
         destroyed = true;
+        if (directSending) QqSendAccessibilityService.cancel();
         main.removeCallbacks(sweepAlbum);
         main.removeCallbacks(continueCaptionSend);
         worker.shutdownNow();
@@ -336,6 +357,8 @@ public class MahouInputMethodService extends InputMethodService {
             EditorInfo info = getCurrentInputEditorInfo();
             String target = info == null ? "" : info.packageName;
             JSONObject result = new JSONObject().put("active", inputActive).put("sensitive", sensitive(info))
+                    .put("directSendSupported", directSendSupported)
+                    .put("sending", directSending)
                     .put("canSend", inputActive && !sensitive(info) && isQqTarget(target));
             evaluate("window.receiveInputTarget&&window.receiveInputTarget(" + JSONObject.quote(result.toString()) + ");");
         } catch (Exception ignored) {}
@@ -398,9 +421,28 @@ public class MahouInputMethodService extends InputMethodService {
             return;
         }
         if (destroyed) return;
-        if (exportBusy) {
-            updateImeSendState("error", "上一张还在处理，请稍候");
+        if (exportBusy || directSending) {
+            updateImeSendState("busy", "上一张还在处理，请稍候");
             notice("上一张还在处理");
+            return;
+        }
+        refreshDirectSendSupported(info);
+        if (directSendSupported) {
+            try {
+                RenderParams image = RenderParams.fromState(this, exportWidth(this));
+                String problem = QqSendAccessibilityService.begin(this, image);
+                if (problem != null) {
+                    updateImeSendState("error", problem);
+                    notice(problem, 4200);
+                    return;
+                }
+                directSending = true;
+                updateImeSendState("busy", "正在发到当前聊天…");
+                requestHideSelf(0);
+            } catch (org.json.JSONException error) {
+                updateImeSendState("error", "生成图片失败，请重试");
+                notice("生成图片失败，请重试");
+            }
             return;
         }
         exportBusy = true;
@@ -410,7 +452,7 @@ public class MahouInputMethodService extends InputMethodService {
             Uri media = null;
             try {
                 bitmap = StickerRenderer.render(getApplicationContext(),
-                        RenderParams.fromState(getApplicationContext(), exportWidth()));
+                        RenderParams.fromState(getApplicationContext(), exportWidth(this)));
                 sweep();
                 long now = System.currentTimeMillis();
                 ContentValues values = new ContentValues();
@@ -451,8 +493,15 @@ public class MahouInputMethodService extends InputMethodService {
         });
     }
 
-    private int exportWidth() {
-        switch (getSharedPreferences("mahou_popup_prefs", MODE_PRIVATE).getString("qqExportSize", "normal")) {
+    void onDirectSendFinished(String state, String message) {
+        directSending = false;
+        if (destroyed) return;
+        updateImeSendState(state, message);
+        notice(message, "submitted".equals(state) ? 1800 : 4000);
+    }
+
+    static int exportWidth(Context context) {
+        switch (context.getSharedPreferences("mahou_popup_prefs", MODE_PRIVATE).getString("qqExportSize", "normal")) {
             case "small": return 720;
             case "large": return 1280;
             case "xlarge": return 1600;
@@ -476,7 +525,7 @@ public class MahouInputMethodService extends InputMethodService {
 
     private void copy(String dataUrl) {
         if (destroyed) return;
-        if (exportBusy) { notice("上一张还在处理"); return; }
+        if (exportBusy || directSending) { notice("上一张还在处理"); return; }
         exportBusy = true;
         worker.execute(() -> {
             File temporary = null;
@@ -513,20 +562,20 @@ public class MahouInputMethodService extends InputMethodService {
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 
     private void openCaptionEditor() {
-        if (destroyed) return;
+        if (destroyed || !inputActive || !isInputViewShown() || switchingKeyboard || captionEditorOpen) return;
         EditorInfo info = getCurrentInputEditorInfo();
+        refreshDirectSendSupported(info);
         captionEditorTarget = info == null || info.packageName == null ? "" : info.packageName;
+        QqSendAccessibilityService.ChatTarget chat = directSendSupported ? QqSendAccessibilityService.captureChat() : null;
+        boolean autoSend = directSendSupported;
         pendingCaptionSend = false;
         captionSendWaits = 0;
-        boolean builtInKeyboard = InputMethodSupport.useBuiltInTextKeyboard(this);
-        startActivity(ImeEditorActivity.intent(this).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION));
-        if (builtInKeyboard) {
-            requestHideSelf(0);
-        } else {
-            // Keep the existing phone-keyboard flow as the default.
-            handOffToTextKeyboard(false);
-        }
+        requestHideSelf(0);
+        startActivity(ImeEditorActivity.intent(this, autoSend, chat));
+        if (!InputMethodSupport.useBuiltInTextKeyboard(this)) handOffToTextKeyboard(true);
     }
+
+    static void setCaptionEditorOpen(boolean open) { captionEditorOpen = open; }
 
     private void previousKeyboard() { previousKeyboard(false); }
 
@@ -587,7 +636,7 @@ public class MahouInputMethodService extends InputMethodService {
         }
         @JavascriptInterface public void importCurrentDraft() { main.post(MahouInputMethodService.this::readDraft); }
         @JavascriptInterface public void requestInputTarget() { main.post(MahouInputMethodService.this::deliverTarget); }
-        @JavascriptInterface public void shareToQQNative() { main.post(() -> sendNative()); }
+        @JavascriptInterface public void shareToQQNative() { main.post(MahouInputMethodService.this::sendNative); }
         @JavascriptInterface public void shareImage(String dataUrl) { main.post(() -> copy(dataUrl)); }
         @JavascriptInterface public void hidePanel() { main.post(() -> { if (!destroyed) requestHideSelf(0); }); }
         @JavascriptInterface public void previousKeyboard() { main.post(MahouInputMethodService.this::previousKeyboard); }

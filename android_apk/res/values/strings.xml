@@ -7,4 +7,6 @@
     <string name="popup_notification_text">点按返回生成器，或使用操作按钮关闭悬浮窗</string>
     <string name="popup_restore">恢复窗口</string>
     <string name="popup_stop">关闭</string>
+    <string name="qq_send_service_name">魔裁 QQ 辅助发送</string>
+    <string name="qq_send_service_description">在你点击魔裁的“发到 QQ”后，识别当前聊天，打开本次图片的临时相册，选中一张图片并点击 QQ 发送。界面内容在本机处理。</string>
 </resources>

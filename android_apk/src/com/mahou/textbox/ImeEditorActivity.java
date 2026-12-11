@@ -8,38 +8,58 @@ import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
 import android.view.ViewGroup;
+import android.widget.Toast;
+import androidx.core.content.IntentCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import org.json.JSONObject;
 
-/** Translucent caption sheet. Typing stays in 魔裁 so returning never needs the IME picker. */
+/** One caption composer displayed above either the phone keyboard or the built-in keys. */
 public class ImeEditorActivity extends Activity {
     private static final int REQUEST_RECORD_AUDIO = 8021;
+    private static final String EXTRA_DIRECT = "directSend";
+    private static final String EXTRA_CHAT = "originalChat";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WebView webView;
     private FrameLayout editorRoot;
     private boolean returning;
-    private boolean builtInKeyboard;
+    private volatile boolean builtInKeyboard;
+    private boolean directSend;
+    private QqSendAccessibilityService.ChatTarget originalChat;
+    private final long keyboardDeadline = SystemClock.uptimeMillis() + 650L;
     private boolean voicePreparing;
     private boolean voiceListening;
     private OfflineSpeechInput voiceInput;
 
     @Override @SuppressLint("SetJavaScriptEnabled") protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        MahouInputMethodService.setCaptionEditorOpen(true);
         builtInKeyboard = InputMethodSupport.useBuiltInTextKeyboard(this);
-        int softInputState = builtInKeyboard
-                ? android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
-                : android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE;
-        getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | softInputState);
-        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        directSend = getIntent().getBooleanExtra(EXTRA_DIRECT, false);
+        originalChat = IntentCompat.getParcelableExtra(getIntent(), EXTRA_CHAT, QqSendAccessibilityService.ChatTarget.class);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         editorRoot = root;
         setContentView(root);
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
+            androidx.core.graphics.Insets padding = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.ime());
+            view.setPadding(padding.left, padding.top, padding.right, padding.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
+        ViewCompat.requestApplyInsets(root);
         voiceInput = new OfflineSpeechInput(this);
         createEditorWebView();
     }
@@ -60,9 +80,7 @@ public class ImeEditorActivity extends Activity {
         settings.setBlockNetworkLoads(true);
         view.setBackgroundColor(0);
         view.addJavascriptInterface(new EditorBridge(), "AndroidBridge");
-        view.setWebViewClient(LocalWebContent.createClient(this, () -> {
-            if (webView == view) view.evaluateJavascript("window.initializeImeEditor&&window.initializeImeEditor();", null);
-        }, new LocalWebContent.WebViewLifecycleListener() {
+        view.setWebViewClient(LocalWebContent.createClient(this, () -> initializeEditor(view), new LocalWebContent.WebViewLifecycleListener() {
             @Override public void onMainFrameError(String url, int errorCode, String description) {
                 Log.e("MahouWebView", "caption editor page error " + errorCode + " " + description + " url=" + url);
             }
@@ -77,6 +95,23 @@ public class ImeEditorActivity extends Activity {
         view.loadUrl(LocalWebContent.ORIGIN + "/assets/ime-editor.html");
     }
 
+    private void initializeEditor(WebView view) {
+        if (webView != view || isFinishing()) return;
+        if (!builtInKeyboard && InputMethodSupport.isSelected(this)) {
+            if (SystemClock.uptimeMillis() < keyboardDeadline) {
+                mainHandler.postDelayed(() -> initializeEditor(view), 60L);
+                return;
+            }
+            builtInKeyboard = true;
+        }
+        if (!builtInKeyboard) view.requestFocus();
+        view.evaluateJavascript("window.initializeImeEditor&&window.initializeImeEditor();", ignored -> {
+            if (!builtInKeyboard && webView == view && !isFinishing()) {
+                getSystemService(InputMethodManager.class).showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
+    }
+
     private void replaceEditorWebView(WebView failed) {
         if (webView != failed) return;
         if (failed.getParent() instanceof ViewGroup) ((ViewGroup) failed.getParent()).removeView(failed);
@@ -88,6 +123,7 @@ public class ImeEditorActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
         if (voiceInput != null) {
             voiceInput.close();
             voiceInput = null;
@@ -99,6 +135,7 @@ public class ImeEditorActivity extends Activity {
             webView = null;
         }
         editorRoot = null;
+        MahouInputMethodService.setCaptionEditorOpen(false);
         super.onDestroy();
     }
 
@@ -119,6 +156,10 @@ public class ImeEditorActivity extends Activity {
     }
 
     private void closeEditor() {
+        finish();
+    }
+
+    private void closeEditorForManualSend() {
         boolean selected = InputMethodSupport.selectThisIme(this);
         Log.i("MahouDebug", "editor-close direct=" + selected);
         if (selected) {
@@ -127,6 +168,28 @@ public class ImeEditorActivity extends Activity {
         }
         returning = true;
         InputMethodSupport.showPicker(this);
+    }
+
+    private void sendEditedImage() {
+        if (isFinishing()) return;
+        if (directSend && QqSendAccessibilityService.isAvailable(this)) {
+            String problem;
+            try {
+                RenderParams image = RenderParams.fromState(this, MahouInputMethodService.exportWidth(this));
+                problem = QqSendAccessibilityService.sendFromEditor(this, image, originalChat);
+            } catch (org.json.JSONException error) {
+                problem = "生成图片失败，请重试";
+            }
+            if (problem == null) closeEditor();
+            else showEditorNotice(problem, 4000);
+        } else if (MahouInputMethodService.queueCaptionSendAfterEditor()) {
+            closeEditorForManualSend();
+        } else {
+            showEditorNotice("请从 QQ 或 TIM 聊天中使用发到 QQ", 4000);
+        }
+        if (!isFinishing() && !returning && webView != null) {
+            webView.evaluateJavascript("window.resetEditorSend&&window.resetEditorSend();", null);
+        }
     }
 
     private void startVoiceInput() {
@@ -254,15 +317,13 @@ public class ImeEditorActivity extends Activity {
         @JavascriptInterface public void startVoiceInput() { ImeEditorActivity.this.startVoiceInput(); }
         @JavascriptInterface public void finishImeEditing() { runOnUiThread(ImeEditorActivity.this::closeEditor); }
         @JavascriptInterface public void closeImeEditing() { runOnUiThread(ImeEditorActivity.this::closeEditor); }
-        @JavascriptInterface public boolean sendImeEditingToQQ() {
-            if (!MahouInputMethodService.queueCaptionSendAfterEditor()) return false;
-            runOnUiThread(ImeEditorActivity.this::closeEditor);
-            return true;
-        }
+        @JavascriptInterface public void sendImeEditingToQQ() { runOnUiThread(ImeEditorActivity.this::sendEditedImage); }
         @JavascriptInterface public void showToast(String text) {}
     }
 
-    static Intent intent(android.content.Context context) {
-        return new Intent(context, ImeEditorActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    static Intent intent(android.content.Context context, boolean directSend, QqSendAccessibilityService.ChatTarget chat) {
+        return new Intent(context, ImeEditorActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                .putExtra(EXTRA_DIRECT, directSend).putExtra(EXTRA_CHAT, chat);
     }
 }

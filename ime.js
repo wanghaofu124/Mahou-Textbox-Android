@@ -6,13 +6,14 @@
   const qqButton = document.getElementById("qqButton");
   const qqButtonLabel = qqButton.querySelector("span");
   const idleSendLabel = "发到 QQ";
+  const sendLabel = () => target.directSendSupported ? "发到当前 QQ 聊天" : "把图片保存到相册，再在 QQ 里选择发送";
 
   function resetSendButton() {
     sendState = "idle";
     qqButton.dataset.sendState = "idle";
     qqButtonLabel.textContent = idleSendLabel;
     qqButton.title = "";
-    qqButton.setAttribute("aria-label", "把图片保存到相册，再在 QQ 里选择发送");
+    qqButton.setAttribute("aria-label", sendLabel());
     qqButton.disabled = !target.canSend;
   }
 
@@ -20,8 +21,8 @@
     try {
       const info = typeof value === "string" ? JSON.parse(value) : value;
       target = info;
-      clearTimeout(sendStateTimer);
-      if (sendState !== "busy") resetSendButton();
+      if (info.sending) window.setImeSendState("busy", "正在发到当前聊天…");
+      else if (sendState !== "busy") resetSendButton();
       document.getElementById("readDraftButton").disabled = info.sensitive || !info.active;
       document.getElementById("inputTargetStatus").textContent = info.sensitive ? "安全输入" : info.canSend ? "当前聊天" : "图片台词";
     } catch (_) {}
@@ -39,13 +40,15 @@
     const labels = {
       busy: "处理中…",
       ready: "点+发送",
+      submitted: "已发出",
+      check: "查看聊天",
       error: "重试",
     };
     qqButton.dataset.sendState = state;
     qqButtonLabel.textContent = labels[state] || idleSendLabel;
     qqButton.title = message || "";
-    qqButton.setAttribute("aria-label", message || "把图片保存到相册，再在 QQ 里选择发送");
-    qqButton.disabled = state === "busy" || !target.canSend;
+    qqButton.setAttribute("aria-label", message || sendLabel());
+    qqButton.disabled = state === "busy" || state === "check" || !target.canSend;
     if (state !== "busy" && state !== "idle") {
       sendStateTimer = setTimeout(() => {
         if (sendState === state) resetSendButton();

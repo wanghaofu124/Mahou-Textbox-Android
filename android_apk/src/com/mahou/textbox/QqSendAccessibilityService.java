@@ -41,7 +41,8 @@ public final class QqSendAccessibilityService extends AccessibilityService {
     static final String QQ = "com.tencent.mobileqq";
     private static final String ID = QQ + ":id/";
     private static final String STORE = "mahou_send_temporary_media";
-    private static final String ALBUM_PREFIX = "MahouSend-";
+    private static final String ALBUM_NAME = "MahouSend";
+    private static final String ALBUM_PATH = "Pictures/" + ALBUM_NAME + "/";
     private static final long KEEP_AFTER_SEND_MS = 60_000L;
     private static volatile QqSendAccessibilityService instance;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -56,7 +57,8 @@ public final class QqSendAccessibilityService extends AccessibilityService {
 
     private static final class SendSession {
         final long started = SystemClock.elapsedRealtime();
-        final String album = ALBUM_PREFIX + UUID.randomUUID().toString().substring(0, 8);
+        final String album = ALBUM_NAME;
+        final String fileName = "MahouSend-" + UUID.randomUUID().toString().substring(0, 8) + ".png";
         final ChatTarget chat;
         final RenderParams image;
         final SendResult result;
@@ -66,6 +68,7 @@ public final class QqSendAccessibilityService extends AccessibilityService {
         int albumWindow = -1;
         int folderScrolls;
         long earliestAction;
+        long returnedToChatAt;
         boolean sendClicked;
 
         SendSession(ChatTarget chat, RenderParams image, SendResult result) {
@@ -182,9 +185,16 @@ public final class QqSendAccessibilityService extends AccessibilityService {
         if (originalChat == null) return "无法确认原聊天，请回到 QQ 再发图";
         if (!supportsVersion(editor)) return "自动发送试用版适用于 QQ 9.3.90";
         Context app = editor.getApplicationContext();
-        return begin(editor, image, originalChat, (state, message) ->
-                Toast.makeText(app, message,
-                        "submitted".equals(state) ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show());
+        return begin(editor, image, originalChat, (state, message) -> {
+            if (!InputMethodSupport.isSelected(app) && !InputMethodSupport.selectThisIme(app)) {
+                ImeReturnChip.show(app);
+                if (androidx.core.app.NotificationManagerCompat.from(app).areNotificationsEnabled()) {
+                    ImeReturnNotifier.show(app);
+                }
+            }
+            Toast.makeText(app, message,
+                    "submitted".equals(state) ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show();
+        });
     }
 
     private static String begin(Context context, RenderParams image, ChatTarget expectedChat,
@@ -253,10 +263,11 @@ public final class QqSendAccessibilityService extends AccessibilityService {
         try {
             bitmap = StickerRenderer.render(getApplicationContext(), pending.image);
             if (session != pending) return;
+            clearAlbumFolder();
             ContentValues values = new ContentValues();
-            values.put(Media.DISPLAY_NAME, pending.album + ".png");
+            values.put(Media.DISPLAY_NAME, pending.fileName);
             values.put(Media.MIME_TYPE, "image/png");
-            values.put(Media.RELATIVE_PATH, "Pictures/" + pending.album + "/");
+            values.put(Media.RELATIVE_PATH, ALBUM_PATH);
             values.put(Media.DATE_TAKEN, System.currentTimeMillis());
             values.put(Media.IS_PENDING, 1);
             uri = getContentResolver().insert(Media.EXTERNAL_CONTENT_URI, values);
@@ -346,9 +357,13 @@ public final class QqSendAccessibilityService extends AccessibilityService {
         }
         if (current.stage == Stage.RETURN) {
             if (originalChat) {
+                if (current.returnedToChatAt == 0L) current.returnedToChatAt = SystemClock.elapsedRealtime();
                 AccessibilityNodeInfo latest = latestOutgoingImage(root);
-                if (latest != null && !latest.equals(current.previousImage)) {
-                    mark(current, "image_in_chat");
+                boolean imageBubbleAppeared = latest != null && !latest.equals(current.previousImage);
+                boolean fileCardAppeared = !imageBubbleAppeared && !find(root, node -> text(node).contains(current.fileName), 1).isEmpty();
+                boolean settledInChat = SystemClock.elapsedRealtime() - current.returnedToChatAt >= 1800L;
+                if (imageBubbleAppeared || fileCardAppeared || settledInChat) {
+                    mark(current, imageBubbleAppeared ? "image_in_chat" : (fileCardAppeared ? "file_in_chat" : "chat_settled"));
                     finish("submitted", "已发到当前聊天");
                 }
             }
@@ -532,6 +547,22 @@ public final class QqSendAccessibilityService extends AccessibilityService {
 
     private static void mark(SendSession current, String step) {
         if (BuildConfig.DEBUG) Log.i("MahouQqSend", step + " elapsed_ms=" + (SystemClock.elapsedRealtime() - current.started));
+    }
+
+    private void clearAlbumFolder() {
+        String[] projection = { Media._ID };
+        String selection = Media.RELATIVE_PATH + " = ?";
+        String[] args = { ALBUM_PATH };
+        try (Cursor cursor = getContentResolver().query(Media.EXTERNAL_CONTENT_URI, projection, selection, args, null)) {
+            if (cursor == null) return;
+            int idColumn = cursor.getColumnIndexOrThrow(Media._ID);
+            while (cursor.moveToNext()) {
+                Uri existing = android.content.ContentUris.withAppendedId(Media.EXTERNAL_CONTENT_URI, cursor.getLong(idColumn));
+                removeMedia(existing);
+            }
+        } catch (RuntimeException error) {
+            Log.w("MahouQqSend", "Could not clear previous temporary images", error);
+        }
     }
 
     private void removeLater(Uri uri, long delay) {

@@ -60,17 +60,33 @@ final class InputMethodSupport {
         return result.toString();
     }
 
-    static String textKeyboard(Context context) {
+    static String rememberedTextKeyboard(Context context) {
+        String previous = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("previousTextInputMethod", "");
+        if (previous.isEmpty() || previous.startsWith(context.getPackageName() + "/")) return null;
         InputMethodManager manager = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
         if (manager == null) return null;
-        String previous = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("previousTextInputMethod", "");
-        String fallback = null;
         for (InputMethodInfo info : manager.getEnabledInputMethodList()) {
-            if (context.getPackageName().equals(info.getPackageName())) continue;
             if (info.getId().equals(previous)) return previous;
-            if (fallback == null) fallback = info.getId();
         }
-        return fallback;
+        return null;
+    }
+
+    static String textKeyboard(Context context) {
+        String remembered = rememberedTextKeyboard(context);
+        if (remembered != null) return remembered;
+        InputMethodManager manager = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (manager == null) return null;
+        for (InputMethodInfo info : manager.getEnabledInputMethodList()) {
+            if (!context.getPackageName().equals(info.getPackageName())) return info.getId();
+        }
+        return null;
+    }
+
+    static void rememberCurrentTextKeyboard(Context context) {
+        String current = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+        if (current != null && !current.isEmpty() && !current.startsWith(context.getPackageName() + "/")) {
+            rememberTextKeyboard(context, current);
+        }
     }
 
     static void rememberTextKeyboard(Context context, String id) {

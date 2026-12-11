@@ -22,7 +22,9 @@
 .ime-mode .sendbar button { min-height: 48px; }
 .ime-mode #qqButton[data-send-state="busy"] { cursor: progress; opacity: .78; }
 .ime-mode .picker-search { display: none; }
-.ime-mode .selection-sheet.open { grid-template-rows: auto auto minmax(0,1fr); }
+.ime-mode .selection-sheet.open { grid-template-rows: auto auto auto minmax(0,1fr); }
+.ime-mode .picker-scope { padding: 4px 8px 0; }
+.ime-mode .picker-scope button { min-height: 32px; font-size: 12px; }
 .ime-mode .asset-header { min-height: 48px; padding: 4px 8px; }
 .ime-mode .asset-header strong { font-size: 14px; }
 .ime-mode .asset-header .icon-button { width: 44px; height: 44px; min-height: 44px; flex-basis: 44px; padding: 0; }

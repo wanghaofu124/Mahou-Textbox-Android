@@ -28,6 +28,7 @@
     } catch (_) {}
   };
   window.onInputEnded = () => {
+    window.closeAllOverlays?.();
     target.active = false;
     target.canSend = false;
     document.getElementById("inputTargetStatus").textContent = "图片台词";

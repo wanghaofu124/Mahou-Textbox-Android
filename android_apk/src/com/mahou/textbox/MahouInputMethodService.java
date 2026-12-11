@@ -122,7 +122,8 @@ public class MahouInputMethodService extends InputMethodService {
         filter.addAction(AssetStore.ACTION_ASSETS_CHANGED);
         filter.addAction(InputMethodSupport.ACTION_MODE_CHANGED);
         ContextCompat.registerReceiver(this, changes, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
-        androidx.core.app.NotificationManagerCompat.from(this).cancel(6001);
+        NotificationManagerCompat.from(this).cancel(6001);
+        worker.execute(this::sweep);
     }
 
     @Override @SuppressLint("SetJavaScriptEnabled") public View onCreateInputView() {
@@ -315,6 +316,11 @@ public class MahouInputMethodService extends InputMethodService {
         checkImeWebViewHealth();
     }
 
+    @Override public void onWindowHidden() {
+        evaluate("window.closeAllOverlays&&window.closeAllOverlays();");
+        super.onWindowHidden();
+    }
+
     @Override public void onFinishInput() {
         inputActive = false;
         directSendSupported = false;
@@ -329,8 +335,10 @@ public class MahouInputMethodService extends InputMethodService {
         main.removeCallbacks(continueCaptionSend);
         worker.shutdownNow();
         try { unregisterReceiver(changes); } catch (IllegalArgumentException ignored) {}
-        ImeReturnChip.hide(this);
-        ImeReturnNotifier.hide(this);
+        if (!switchingKeyboard && InputMethodSupport.isSelected(this)) {
+            ImeReturnChip.hide(this);
+            ImeReturnNotifier.hide(this);
+        }
         if (active == this) active = null;
         if (webView != null) {
             if (webView.getParent() instanceof ViewGroup) ((ViewGroup) webView.getParent()).removeView(webView);
@@ -581,17 +589,17 @@ public class MahouInputMethodService extends InputMethodService {
 
     private void previousKeyboard(boolean force) {
         if (switchingKeyboard || destroyed) return;
-        boolean chip = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this);
+        boolean overlayAllowed = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this);
         boolean notes = NotificationManagerCompat.from(this).areNotificationsEnabled();
-        if (!force && !chip && !notes) {
+        if (!force && !overlayAllowed && !notes) {
             startActivity(ImeReturnActivity.prepareIntent(this));
             return;
         }
-        if (chip) ImeReturnChip.show(this);
+        boolean chip = overlayAllowed && ImeReturnChip.show(this);
         if (notes) ImeReturnNotifier.show(this);
         handOffToTextKeyboard(true);
         Toast.makeText(this, chip
-                ? "已切到原键盘。点右上角「回魔裁」，再选魔裁图片输入法。"
+                ? "已切到原键盘。点右侧「回魔裁」，再选魔裁图片输入法。"
                 : (notes
                     ? "已切到原键盘。点通知「回到魔裁」，再选魔裁图片输入法。"
                     : "已切到原键盘。点屏幕下方键盘图标，选回魔裁图片输入法。"),
@@ -601,9 +609,11 @@ public class MahouInputMethodService extends InputMethodService {
     private void handOffToTextKeyboard(boolean allowDirectSwitch) {
         if (switchingKeyboard || destroyed) return;
         switchingKeyboard = true;
-        String keyboard = InputMethodSupport.textKeyboard(this);
+        String remembered = InputMethodSupport.rememberedTextKeyboard(this);
+        String fallback = InputMethodSupport.textKeyboard(this);
         try {
-            if (Build.VERSION.SDK_INT >= 28) switchToPreviousInputMethod();
+            if (remembered != null) switchInputMethod(remembered);
+            else if (Build.VERSION.SDK_INT >= 28) switchToPreviousInputMethod();
             else {
                 InputMethodManager manager = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
                 if (manager != null) manager.switchToLastInputMethod(getWindow().getWindow().getAttributes().token);
@@ -613,9 +623,10 @@ public class MahouInputMethodService extends InputMethodService {
             switchingKeyboard = false;
             if (destroyed) return;
             String current = Settings.Secure.getString(getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
-            if (current != null && !current.startsWith(getPackageName() + "/")) InputMethodSupport.rememberTextKeyboard(this, current);
-            else if (allowDirectSwitch && keyboard != null) {
-                try { switchInputMethod(keyboard); } catch (RuntimeException ignored) {}
+            if (current != null && !current.startsWith(getPackageName() + "/")) {
+                if (remembered == null) InputMethodSupport.rememberTextKeyboard(this, current);
+            } else if (allowDirectSwitch && fallback != null) {
+                try { switchInputMethod(fallback); } catch (RuntimeException ignored) {}
             }
         }, 300);
     }

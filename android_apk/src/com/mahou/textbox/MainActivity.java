@@ -488,6 +488,7 @@ public class MainActivity extends ComponentActivity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        InputMethodSupport.rememberCurrentTextKeyboard(this);
         if (webView == null) createMainWebView();
         if (webView != null) {
             webView.onResume();
@@ -937,6 +938,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void prepareKeyboardAction(String action) {
+        InputMethodSupport.rememberCurrentTextKeyboard(this);
         dismissKeyboard();
         InputMethodSupport.activateImageMode(this);
         performKeyboardAction(action);

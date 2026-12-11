@@ -156,6 +156,14 @@ public class ImeEditorActivity extends Activity {
     }
 
     private void closeEditor() {
+        if (!builtInKeyboard && !InputMethodSupport.isSelected(this)) {
+            closeEditorForManualSend();
+            return;
+        }
+        finish();
+    }
+
+    private void closeEditorForDirectSend() {
         finish();
     }
 
@@ -180,7 +188,7 @@ public class ImeEditorActivity extends Activity {
             } catch (org.json.JSONException error) {
                 problem = "生成图片失败，请重试";
             }
-            if (problem == null) closeEditor();
+            if (problem == null) closeEditorForDirectSend();
             else showEditorNotice(problem, 4000);
         } else if (MahouInputMethodService.queueCaptionSendAfterEditor()) {
             closeEditorForManualSend();

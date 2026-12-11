@@ -1203,6 +1203,12 @@ function closeOverlay(element, syncHistory = true) {
   }
 }
 
+window.closeAllOverlays = function closeAllOverlays() {
+  while (overlayStack.length) {
+    closeOverlay(overlayStack[overlayStack.length - 1].element, false);
+  }
+};
+
 function activeOverlay() {
   return overlayStack.length ? overlayStack[overlayStack.length - 1].element : null;
 }

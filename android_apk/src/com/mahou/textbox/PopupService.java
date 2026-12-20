@@ -1160,6 +1160,10 @@ public class PopupService extends Service {
     }
 
     public class PopupBridge {
+        @JavascriptInterface public String dialogLayout(String text, int width, int height, int min, int max) {
+            return StickerRenderer.dialogLayout(PopupService.this, text, width, height, min, max);
+        }
+
         @JavascriptInterface public String getDirectSendStatus() { return QqSendAccessibilityService.status(PopupService.this); }
         @JavascriptInterface public void openDirectSendSettings() { postAlive(() -> Toast.makeText(PopupService.this, "辅助发送已停用", Toast.LENGTH_SHORT).show()); }
         @JavascriptInterface public void cancelDirectSend() { postAlive(QqSendAccessibilityService::cancel); }
@@ -1288,7 +1292,7 @@ public class PopupService extends Service {
         @JavascriptInterface
         public String listAssets() {
             try {
-                return AssetStore.listAssets(PopupService.this);
+                return AssetStore.displayCatalog(PopupService.this).toString();
             } catch (Exception error) {
                 Log.e("MahouAssets", "listAssets failed", error);
                 return "{\"backgrounds\":[],\"characters\":[],\"emotions\":[]}";

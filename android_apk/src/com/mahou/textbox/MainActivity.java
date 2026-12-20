@@ -640,6 +640,10 @@ public class MainActivity extends ComponentActivity {
     }
 
     public class AndroidBridge {
+        @JavascriptInterface public String dialogLayout(String text, int width, int height, int min, int max) {
+            return StickerRenderer.dialogLayout(MainActivity.this, text, width, height, min, max);
+        }
+
         @JavascriptInterface public String getInputMethodStatus() { return InputMethodSupport.status(MainActivity.this); }
         @JavascriptInterface public String getDirectSendStatus() { return QqSendAccessibilityService.status(MainActivity.this); }
         @JavascriptInterface public void openDirectSendSettings() { runOnUiThread(() -> QqSendAccessibilityService.openSettings(MainActivity.this)); }
@@ -736,7 +740,7 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface
         public String listAssets() {
             try {
-                return AssetStore.listAssets(MainActivity.this);
+                return AssetStore.displayCatalog(MainActivity.this).toString();
             } catch (Exception error) {
                 if (BuildConfig.DEBUG) Log.e("MahouAssets", "listAssets failed", error);
                 return "{\"backgrounds\":[],\"characters\":[],\"emotions\":[]}";

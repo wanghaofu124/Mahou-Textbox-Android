@@ -632,13 +632,17 @@ public class MahouInputMethodService extends InputMethodService {
     }
 
     public final class ImeBridge {
+        @JavascriptInterface public String dialogLayout(String text, int width, int height, int min, int max) {
+            return StickerRenderer.dialogLayout(MahouInputMethodService.this, text, width, height, min, max);
+        }
+
         @JavascriptInterface public String getGeneratorState() { return GeneratorStateStore.read(MahouInputMethodService.this); }
         @JavascriptInterface public String updateGeneratorState(String patch) {
             try { return GeneratorStateStore.update(MahouInputMethodService.this, patch); }
             catch (Exception error) { return "{\"error\":\"无法保存台词\"}"; }
         }
         @JavascriptInterface public String listAssets() {
-            try { return AssetStore.listAssets(MahouInputMethodService.this); }
+            try { return AssetStore.displayCatalog(MahouInputMethodService.this).toString(); }
             catch (Exception error) { return "{\"backgrounds\":[],\"characters\":[],\"emotions\":[]}"; }
         }
         @JavascriptInterface public String getAppInfo() {

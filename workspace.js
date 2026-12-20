@@ -14,6 +14,35 @@
     if (image && image.getAttribute("src") !== source) image.src = source;
   }
 
+  function syncGameSwitcher() {
+    const games = typeof gameItems === "function" ? gameItems() : [];
+    const active = typeof currentGame === "function" ? currentGame() : { id: "mahou", label: "魔裁" };
+    const show = games.length > 1;
+    const bar = document.getElementById("gameBar");
+    if (bar) {
+      bar.hidden = !show;
+      if (show) {
+        bar.replaceChildren(...games.map((item) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.setAttribute("role", "tab");
+          btn.setAttribute("aria-selected", String(item.id === active.id));
+          btn.textContent = item.label;
+          btn.addEventListener("click", () => selectGame(item.id));
+          return btn;
+        }));
+      }
+    }
+    const imeBtn = document.getElementById("gameSwitchButton");
+    if (imeBtn) {
+      imeBtn.hidden = !show;
+      if (show) {
+        imeBtn.textContent = `${active.label} ▾`;
+        imeBtn.setAttribute("aria-label", `切换游戏风格，当前${active.label}`);
+      }
+    }
+  }
+
   function syncWorkspace(event) {
     const changedFields = event && event.detail && event.detail.changedFields;
     if (Array.isArray(changedFields) && changedFields.length === 1 && changedFields[0] === "text") {
@@ -21,9 +50,11 @@
       if (counter) counter.textContent = `${lineText.value.length} / 180`;
       return;
     }
+    syncGameSwitcher();
+    const game = typeof currentGame === "function" ? currentGame() : { id: "mahou", label: "魔裁" };
     const character = currentCharacter();
     const emotion = Number(emotionSelect.value) || 1;
-    thumb("currentCharacterThumb", character.custom ? character.src : `${character.key}/${character.key} (1).png`);
+    thumb("currentCharacterThumb", character.src || roleSource(character, 1));
     thumb("currentEmotionThumb", roleSource(character, emotion));
     thumb("currentBackgroundThumb", currentBackground().src);
     const counter = document.getElementById("textCounter");
@@ -36,10 +67,16 @@
     document.getElementById("pickBackground")?.setAttribute("aria-label", `选择背景，当前${backgroundLabel.textContent}`);
     const summary = document.getElementById("catalogSummary");
     if (summary) {
-      const customCount = characterItems().filter((item) => item.custom).length + backgroundItems().filter((item) => item.custom).length;
-      summary.textContent = customCount
-        ? `内置 ${characters.length} · 自定义 ${customCount}`
-        : `内置角色 ${characters.length} · 背景 ${builtInBackgrounds().length}`;
+      const chars = characterItems();
+      const bgs = backgroundItems();
+      if (game.id !== "mahou") {
+        summary.textContent = `${game.label} · 角色 ${chars.length} · 背景 ${bgs.length}`;
+      } else {
+        const customCount = chars.filter((item) => item.custom).length + bgs.filter((item) => item.custom).length;
+        summary.textContent = customCount
+          ? `内置 ${characters.length} · 自定义 ${customCount}`
+          : `内置角色 ${characters.length} · 背景 ${builtInBackgrounds().length}`;
+      }
     }
     if (document.querySelector(".selection-sheet.open")) renderPicker();
   }
@@ -47,15 +84,15 @@
   function pickerItems() {
     if (pickerKind === "character") return characterItems().map((item) => ({
       key: item.key, label: item.name, custom: Boolean(item.custom),
-      src: item.custom ? item.src : `${item.key}/${item.key} (1).png`,
+      src: item.src || roleSource(item, 1),
     }));
     if (pickerKind === "background") return backgroundItems().map((item) => ({ ...item, custom: Boolean(item.custom) }));
     const character = currentCharacter();
     return Array.from({ length: character.emotions }, (_, index) => ({
       key: String(index + 1),
       custom: Boolean(character.custom),
-      label: character.custom ? (character.emotionItems[index]?.label || `表情 ${index + 1}`) : `表情 ${index + 1}`,
-      src: character.custom ? (character.emotionItems[index]?.src || character.src) : `${character.key}/${character.key} (${index + 1}).png`,
+      label: character.emotionItems?.[index]?.label || `表情 ${index + 1}`,
+      src: roleSource(character, index + 1),
     }));
   }
 
@@ -287,6 +324,14 @@
     if (status.mode === "popup") return;
     if (!await showConfirmDialog({ title: "改用悬浮窗？", message: "图片面板将收起，文字键盘仍可使用。", confirmText: "切换", danger: false })) return;
     window.AndroidBridge?.startPopupMode?.();
+  });
+  document.getElementById("gameSwitchButton")?.addEventListener("click", () => {
+    const games = typeof gameItems === "function" ? gameItems() : [];
+    if (games.length < 2) return;
+    const index = games.findIndex((item) => item.id === currentGame().id);
+    const next = games[(Math.max(0, index) + 1) % games.length];
+    selectGame(next.id);
+    showAppNotice(`已切换到「${next.label}」`);
   });
   document.getElementById("openCustomButton")?.addEventListener("click", () => { if (typeof openAssetManager === "function") openAssetManager(); });
   document.getElementById("pickCharacter")?.addEventListener("click", () => window.openMaterialPicker("character"));

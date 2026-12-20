@@ -21,8 +21,8 @@ android {
         applicationId "com.mahou.textbox"
         minSdk 23
         targetSdk 35
-        versionCode 61
-        versionName "0.7.30"
+        versionCode 64
+        versionName "0.7.33"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 

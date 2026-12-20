@@ -7,7 +7,7 @@ import org.junit.Test;
 public class VersionContractTest {
     @Test
     public void publicReleaseVersionIsPinned() {
-        assertEquals("0.7.30", BuildConfig.VERSION_NAME);
-        assertEquals(61, BuildConfig.VERSION_CODE);
+        assertEquals("0.7.33", BuildConfig.VERSION_NAME);
+        assertEquals(64, BuildConfig.VERSION_CODE);
     }
 }

@@ -25,6 +25,31 @@ const UI_THEME_META_COLORS = {
 const ROLE_TOP = 134;
 const TEXT_TOP_LEFT = [728, 355];
 const TEXT_BOTTOM_RIGHT = [2339, 800];
+const BUILT_IN_GAME = {
+  id: "mahou",
+  label: "魔裁",
+  custom: false,
+  canvasWidth: CANVAS_WIDTH,
+  canvasHeight: CANVAS_HEIGHT,
+  frameMode: "baked",
+  roleLayer: "above_frame",
+  roleFit: "stretch",
+  windowScale: 2,
+  backOpacity: 0.84,
+  tileOpacity: 0.22,
+  showPauseArrow: false,
+  frameRect: { x: 0, y: 0, w: CANVAS_WIDTH, h: CANVAS_HEIGHT },
+  roleRect: { x: 0, y: ROLE_TOP, w: 700, h: 700 },
+  textRect: { x: TEXT_TOP_LEFT[0], y: TEXT_TOP_LEFT[1], w: TEXT_BOTTOM_RIGHT[0] - TEXT_TOP_LEFT[0], h: TEXT_BOTTOM_RIGHT[1] - TEXT_TOP_LEFT[1] },
+  minFontSize: 12,
+  maxFontSize: 145,
+  textColor: "#ffffff",
+  bracketColor: "#89b1fb",
+  nameStyle: "blocks",
+  nameBox: { x: 759, y: 73, h: 120, padX: 20, fontSize: 120, color: "#ffffff" },
+};
+let activeGameKey = "mahou";
+const lastSelectionByGame = new Map();
 
 const characters = [
   { key: "ema", name: "樱羽艾玛", emotions: 8, color: [253, 145, 175], nameParts: [["樱", 759, 73, 186, [253, 145, 175]], ["羽", 949, 175, 92], ["艾", 1039, 117, 147], ["玛", 1183, 175, 92]] },
@@ -246,7 +271,7 @@ function escapeHtml(value) {
 }
 
 function emptyAssets() {
-  return { backgrounds: [], characters: [], emotions: [] };
+  return { backgrounds: [], characters: [], emotions: [], themes: [] };
 }
 
 function loadAssets() {
@@ -268,6 +293,7 @@ function normalizeAssets(value) {
     backgrounds: Array.isArray(value.backgrounds) ? value.backgrounds : [],
     characters: Array.isArray(value.characters) ? value.characters : [],
     emotions: Array.isArray(value.emotions) ? value.emotions : [],
+    themes: Array.isArray(value.themes) ? value.themes : [],
   };
 }
 
@@ -323,6 +349,7 @@ function nativeSaveCharacterBundle(character, emotion, dataUrl) {
 
 function currentBackupSettings() {
   return {
+    game: currentGame().id,
     lineText: lineText.value,
     character: characterSelect.value,
     emotion: emotionSelect.value,
@@ -339,13 +366,16 @@ function applyBackupSettings(settings) {
   if (typeof settings.uiTheme === "string") saveUiThemeKey(settings.uiTheme);
   if (typeof settings.qqExportSize === "string") saveQqExportSizeKey(settings.qqExportSize);
   if (typeof settings.textKeyboard === "string") saveTextKeyboardMode(settings.textKeyboard);
-  reloadAndRefreshSelections(settings.character, settings.background);
+  if (typeof settings.game === "string" && settings.game) activeGameKey = normalizeGameKey(settings.game);
+  reloadAndRefreshSelections(settings.character, settings.background, activeGameKey);
   if (settings.emotion && Array.from(emotionSelect.options).some((option) => option.value === settings.emotion)) {
     emotionSelect.value = settings.emotion;
   }
   updateControlLabels();
+  syncPreviewStageGeometry();
   saveGeneratorState();
   applyUiTheme(loadUiThemeKey());
+  window.dispatchEvent(new CustomEvent("assetschange"));
   render();
 }
 
@@ -391,7 +421,7 @@ function nativeUpdateAsset(id, patch) {
     return result;
   }
 
-  for (const key of ["backgrounds", "characters", "emotions"]) {
+  for (const key of ["backgrounds", "characters", "emotions", "themes"]) {
     const index = assetState[key].findIndex((item) => item.id === id);
     if (index >= 0) {
       assetState[key][index] = { ...assetState[key][index], ...patch };
@@ -418,25 +448,93 @@ function nativeDeleteAsset(kind, id) {
   return true;
 }
 
+function normalizeThemeItem(item) {
+  const cw = Number(item.canvasWidth) || 1280;
+  const ch = Number(item.canvasHeight) || 960;
+  const fr = item.frameRect || { x: 0, y: ch - 240, w: cw, h: 240 };
+  const rr = item.roleRect || { x: 24, y: ch - 216, w: 192, h: 192 };
+  const tr = item.textRect || { x: 248, y: ch - 192, w: Math.max(100, cw - 280), h: 164 };
+  const nb = item.nameBox || { x: 232, y: Math.max(0, ch - 272), h: 84, padX: 30, fontSize: 36, color: "#ffd2dc" };
+  return {
+    id: item.id,
+    label: item.label || item.id,
+    custom: item.custom !== false,
+    src: assetSource(item),
+    canvasWidth: cw,
+    canvasHeight: ch,
+    frameMode: item.frameMode || "overlay",
+    roleLayer: item.roleLayer || "above_frame",
+    roleFit: item.roleFit || "contain",
+    windowScale: Number(item.windowScale) || 2,
+    backOpacity: Number.isFinite(Number(item.backOpacity)) ? Number(item.backOpacity) : 0.84,
+    tileOpacity: Number.isFinite(Number(item.tileOpacity)) ? Number(item.tileOpacity) : 0.22,
+    showPauseArrow: item.showPauseArrow !== false,
+    frameRect: { x: Number(fr.x) || 0, y: Number(fr.y) || 0, w: Number(fr.w) || cw, h: Number(fr.h) || ch },
+    roleRect: { x: Number(rr.x) || 0, y: Number(rr.y) || 0, w: Number(rr.w) || 192, h: Number(rr.h) || 192 },
+    textRect: { x: Number(tr.x) || 0, y: Number(tr.y) || 0, w: Number(tr.w) || cw, h: Number(tr.h) || 164 },
+    minFontSize: Number(item.minFontSize) || 16,
+    maxFontSize: Number(item.maxFontSize) || 48,
+    textColor: item.textColor || "#ffffff",
+    bracketColor: item.bracketColor || "#89b1fb",
+    nameStyle: item.nameStyle || "window_box",
+    nameBox: {
+      x: Number(nb.x) || 0,
+      y: Number(nb.y) || 0,
+      h: Number(nb.h) || 84,
+      padX: Number(nb.padX) || 30,
+      fontSize: Number(nb.fontSize) || 36,
+      color: nb.color || "#ffd2dc",
+    },
+  };
+}
+
+function gameItems() {
+  return [BUILT_IN_GAME].concat((assetState.themes || []).map(normalizeThemeItem));
+}
+
+function normalizeGameKey(value) {
+  const key = typeof value === "string" && value ? value : "mahou";
+  return gameItems().some((item) => item.id === key) ? key : "mahou";
+}
+
+function currentGame() {
+  const key = normalizeGameKey(activeGameKey);
+  activeGameKey = key;
+  return gameItems().find((item) => item.id === key) || BUILT_IN_GAME;
+}
+
+function matchesGame(itemGameId, gameId) {
+  const owner = itemGameId || "mahou";
+  return owner === gameId;
+}
+
 function builtInBackgrounds() {
   return Array.from({ length: BUILT_IN_BACKGROUND_COUNT }, (_, index) => {
     const number = index + 1;
     return {
       key: `builtin-${number}`,
       label: `背景 ${number}`,
+      gameId: "mahou",
       src: `background/c${number}.png`,
     };
   });
 }
 
-function backgroundItems() {
+function allBackgroundItems() {
   return builtInBackgrounds().concat(assetState.backgrounds.map((item, index) => ({
     key: item.id,
     id: item.id,
-    custom: true,
+    custom: item.custom !== false,
+    gameId: item.gameId || "mahou",
     label: item.label || `自定义背景 ${index + 1}`,
     src: assetSource(item),
   })));
+}
+
+function backgroundItems(gameId = currentGame().id) {
+  const all = allBackgroundItems();
+  const filtered = all.filter((item) => matchesGame(item.gameId, gameId));
+  return filtered.length ? filtered : all;
 }
 
 function assetSource(item) {
@@ -446,16 +544,21 @@ function assetSource(item) {
   return item.src;
 }
 
-function customCharacters() {
-  return assetState.characters.map((item, index) => {
-    const emotions = assetState.emotions
-      .filter((emotion) => emotion.ownerId === item.id)
-      .sort((a, b) => (a.order || 0) - (b.order || 0))
-      .map((emotion) => ({ ...emotion, src: assetSource(emotion) }));
+function catalogCharacters() {
+  if (assetState.roles) return assetState.roles;
+  const groups = new Map();
+  for (const emotion of assetState.emotions) {
+    if (!groups.has(emotion.ownerId)) groups.set(emotion.ownerId, []);
+    groups.get(emotion.ownerId).push({ ...emotion, src: assetSource(emotion) });
+  }
+  const roles = assetState.characters.map((item, index) => {
+    const emotions = groups.get(item.id) || [];
+    emotions.sort((a, b) => (a.order || 0) - (b.order || 0));
     return {
       key: item.id,
       id: item.id,
-      custom: true,
+      custom: item.custom !== false,
+      gameId: item.gameId || "mahou",
       name: item.label || `自定义角色 ${index + 1}`,
       emotions: Math.max(1, emotions.length),
       emotionItems: emotions,
@@ -471,10 +574,64 @@ function customCharacters() {
       }],
     };
   });
+  if (window.AndroidBridge?.listAssets) assetState.roles = roles;
+  return roles;
 }
 
-function characterItems() {
-  return characters.concat(customCharacters());
+function allCharacterItems() {
+  return characters.concat(catalogCharacters());
+}
+
+function characterItems(gameId = currentGame().id) {
+  const all = allCharacterItems();
+  const filtered = all.filter((item) => matchesGame(item.gameId, gameId));
+  return filtered.length ? filtered : all;
+}
+
+function syncPreviewStageGeometry() {
+  const theme = currentGame();
+  const ratio = `${theme.canvasWidth} / ${theme.canvasHeight}`;
+  const stage = canvas && canvas.closest(".preview-stage");
+  if (stage) stage.style.aspectRatio = ratio;
+  if (canvas) canvas.style.aspectRatio = ratio;
+  document.documentElement.dataset.gameRatio = (theme.canvasWidth / theme.canvasHeight) < 2 ? "tall" : "wide";
+  const tr = theme.textRect;
+  const applyTextBox = (el) => {
+    if (!el) return;
+    el.style.left = `${(tr.x / theme.canvasWidth) * 100}%`;
+    el.style.top = `${(tr.y / theme.canvasHeight) * 100}%`;
+    el.style.width = `${(tr.w / theme.canvasWidth) * 100}%`;
+    el.style.height = `${(tr.h / theme.canvasHeight) * 100}%`;
+  };
+  if (lineText && lineText.classList.contains("inline-line-text")) applyTextBox(lineText);
+  applyTextBox($("imeDraft"));
+}
+
+function selectGame(gameId) {
+  const nextGame = normalizeGameKey(gameId);
+  if (nextGame === currentGame().id) return;
+  lastSelectionByGame.set(currentGame().id, {
+    character: characterSelect.value,
+    emotion: emotionSelect.value,
+    background: backgroundSelect.value,
+  });
+  activeGameKey = nextGame;
+  const saved = lastSelectionByGame.get(nextGame) || {};
+  refreshCharacterOptions(saved.character);
+  refreshBackgroundOptions(saved.background);
+  updateEmotionOptions(saved.emotion || "1");
+  syncPreviewStageGeometry();
+  updateControlLabels();
+  saveGeneratorState({
+    game: nextGame,
+    character: characterSelect.value,
+    emotion: emotionSelect.value,
+    background: backgroundSelect.value,
+  });
+  window.dispatchEvent(new CustomEvent("generatorchange", {
+    detail: { ...generatorSnapshot, changedFields: ["game", "character", "emotion", "background"] },
+  }));
+  requestRender();
 }
 
 function normalizeBackgroundKey(value) {
@@ -497,7 +654,13 @@ function refreshBackgroundOptions(preferredKey) {
 
 function saveGeneratorState(explicitPatch) {
   try {
-    const values = { text: lineText.value, character: characterSelect.value, emotion: emotionSelect.value, background: backgroundSelect.value };
+    const values = {
+      game: currentGame().id,
+      text: lineText.value,
+      character: characterSelect.value,
+      emotion: emotionSelect.value,
+      background: backgroundSelect.value,
+    };
     const patch = explicitPatch || Object.fromEntries(Object.entries(values).filter(([key, value]) => generatorSnapshot[key] !== value));
     generatorSnapshot = window.MahouState.update(patch);
   } catch (error) {
@@ -508,26 +671,31 @@ function saveGeneratorState(explicitPatch) {
 function applyGeneratorState(state, changedFields) {
   if (!state) return;
   let fullRefresh = !Array.isArray(changedFields);
-  const changed = new Set(fullRefresh ? ["text", "character", "emotion", "background"] : changedFields);
+  const changed = new Set(fullRefresh ? ["game", "text", "character", "emotion", "background"] : changedFields);
   if (!fullRefresh && changed.size === 0) return;
 
-  if (fullRefresh || changed.has("character") || changed.has("background")) {
-    if (!characterItems().some((item) => item.key === state.character)
-        || !backgroundItems().some((item) => item.key === state.background)) {
+  if (fullRefresh || changed.has("game") || changed.has("character") || changed.has("background")) {
+    const desiredGame = state.game || "mahou";
+    if (!gameItems().some((item) => item.id === desiredGame)
+        || !allCharacterItems().some((item) => item.key === state.character)
+        || !allBackgroundItems().some((item) => item.key === state.background)) {
       reloadAssets();
       fullRefresh = true;
     }
   }
-  generatorSnapshot = { ...state };
+  if (fullRefresh || changed.has("game")) {
+    activeGameKey = normalizeGameKey(state.game);
+  }
+  generatorSnapshot = { ...state, game: activeGameKey };
   if (changed.has("text") && typeof state.text === "string" && lineText.value !== state.text) lineText.value = state.text;
-  if (fullRefresh || changed.has("character")) refreshCharacterOptions(state.character);
-  if (fullRefresh || changed.has("background")) refreshBackgroundOptions(state.background);
-  if (fullRefresh || changed.has("character") || changed.has("emotion")) updateEmotionOptions(state.emotion);
+  if (fullRefresh || changed.has("game") || changed.has("character")) refreshCharacterOptions(state.character);
+  if (fullRefresh || changed.has("game") || changed.has("background")) refreshBackgroundOptions(state.background);
+  if (fullRefresh || changed.has("game") || changed.has("character") || changed.has("emotion")) updateEmotionOptions(state.emotion);
+  syncPreviewStageGeometry();
   window.dispatchEvent(new CustomEvent("generatorchange", {
-    detail: { ...state, changedFields: fullRefresh ? ["text", "character", "emotion", "background"] : [...changed] },
+    detail: { ...generatorSnapshot, changedFields: fullRefresh ? ["game", "text", "character", "emotion", "background"] : [...changed] },
   }));
-  const textOnlyWhileEditing = changed.size === 1 && changed.has("text") && document.activeElement === lineText;
-  if (!textOnlyWhileEditing) requestRender();
+  requestRender();
 }
 
 window.receiveGeneratorState = (state) => window.MahouState.receive(state);
@@ -597,11 +765,12 @@ function fillSelect(select, items, valueGetter, labelGetter) {
 }
 
 function currentCharacter() {
-  return characterItems().find((item) => item.key === characterSelect.value) || characterItems()[2];
+  const items = characterItems();
+  return items.find((item) => item.key === characterSelect.value) || items[0] || allCharacterItems()[2];
 }
 
 function currentEmotionItem(character) {
-  if (!character.custom) return null;
+  if (!character.emotionItems) return null;
   const index = Math.max(0, (Number(emotionSelect.value) || 1) - 1);
   return character.emotionItems[index] || character.emotionItems[0] || null;
 }
@@ -609,14 +778,14 @@ function currentEmotionItem(character) {
 function updateEmotionOptions(preferredValue) {
   const character = currentCharacter();
   const current = Number(preferredValue || emotionSelect.value) || 1;
-  const options = character.custom
+  const options = character.emotionItems
     ? (character.emotionItems.length ? character.emotionItems : [{ id: "base", label: "表情 1" }])
     : Array.from({ length: character.emotions }, (_, index) => index + 1);
   fillSelect(
     emotionSelect,
     options,
-    (item, index) => character.custom ? String(index + 1) : item,
-    (item, index) => character.custom ? (item.label || `表情 ${index + 1}`) : `表情 ${item}`
+    (item, index) => String(index + 1),
+    (item, index) => item.label || `表情 ${index + 1}`
   );
   emotionSelect.value = String(Math.min(current, character.emotions));
   updateControlLabels();
@@ -668,25 +837,11 @@ function chooseRandom() {
 function refreshCharacterOptions(preferredKey) {
   const items = characterItems();
   fillSelect(characterSelect, items, (item) => item.key, (item) => item.name);
-  characterSelect.value = items.some((item) => item.key === preferredKey) ? preferredKey : (items.some((item) => item.key === characterSelect.value) ? characterSelect.value : "sherri");
-}
-
-function fitInlineComposer() {
-  const stage = lineText.closest(".preview-stage");
-  if (!stage) return;
-  if (document.activeElement !== lineText) { stage.style.maxWidth = ""; return; }
-  const composer = stage.closest(".inline-composer");
-  const content = composer.parentElement;
-  const styles = getComputedStyle(content);
-  const siblings = [...content.children].filter((item) => item !== composer && item.getBoundingClientRect().height > 0);
-  const otherHeight = siblings.reduce((sum, item) => sum + item.getBoundingClientRect().height, 0);
-  const toolsHeight = composer.querySelector(".composer-tools").getBoundingClientRect().height;
-  const room = content.clientHeight - otherHeight - toolsHeight - 2
-    - (parseFloat(styles.rowGap) || 0) * siblings.length
-    - (parseFloat(styles.paddingTop) || 0) - (parseFloat(styles.paddingBottom) || 0);
-  // Keep the image and controls inside the keyboard-reduced viewport without stretching it.
-  stage.style.maxWidth = `${Math.max(1, room) * CANVAS_WIDTH / CANVAS_HEIGHT}px`;
-  content.scrollTop = 0;
+  characterSelect.value = items.some((item) => item.key === preferredKey)
+    ? preferredKey
+    : (items.some((item) => item.key === characterSelect.value)
+      ? characterSelect.value
+      : (items.some((item) => item.key === "sherri") ? "sherri" : items[0].key));
 }
 
 window.setupImageDoubleTap = function setupImageDoubleTap(surface, action) {
@@ -735,7 +890,7 @@ window.beginInlineTextEditing = function beginInlineTextEditing() {
 };
 
 function setupControls() {
-  generatorSnapshot = window.MahouState.initialize({ text: lineText.value, character: "ema", emotion: "1", background: "builtin-1" });
+  generatorSnapshot = window.MahouState.initialize({ game: "mahou", text: lineText.value, character: "ema", emotion: "1", background: "builtin-1" });
   applyGeneratorState(generatorSnapshot);
   window.MahouState.subscribe(applyGeneratorState);
 
@@ -761,14 +916,16 @@ function setupControls() {
   backgroundNext.addEventListener("click", () => stepNumericSelect(backgroundSelect, 1));
   lineText.addEventListener("input", () => {
     saveGeneratorState({ text: lineText.value });
-    if (document.activeElement !== lineText) requestRender();
+    requestRender();
   });
   if (lineText.classList.contains("inline-line-text")) {
-    const refreshEditor = () => { requestAnimationFrame(fitInlineComposer); requestRender(); };
-    lineText.addEventListener("focus", () => { lineText.classList.add("inline-editing"); refreshEditor(); });
-    lineText.addEventListener("blur", () => { lineText.classList.remove("inline-editing"); lineText.readOnly = true; lineText.tabIndex = -1; refreshEditor(); });
-    if (window.ResizeObserver) new ResizeObserver(fitInlineComposer).observe(lineText.closest(".workspace-content"));
-    else window.addEventListener("resize", fitInlineComposer);
+    lineText.addEventListener("focus", () => {
+      lineText.classList.add("inline-editing");
+      lineText.closest(".workspace-content").scrollTop = 0;
+      requestRender();
+    });
+    lineText.addEventListener("blur", () => { lineText.classList.remove("inline-editing"); lineText.readOnly = true; lineText.tabIndex = -1; requestRender(); });
+    if (window.ResizeObserver) new ResizeObserver(requestRender).observe(lineText.closest(".preview-stage"));
     window.setupImageDoubleTap(canvas, window.beginInlineTextEditing);
     $("editTextButton")?.addEventListener("click", window.beginInlineTextEditing);
     for (const id of ["editTextButton", "randomButton", "clearTextButton"]) {
@@ -845,6 +1002,7 @@ function wrapParagraph(paragraph, maxWidth, context = ctx) {
         if (context.measureText(slice + char).width > maxWidth) break;
         slice += char;
       }
+      if (!slice) slice = String.fromCodePoint(buffer.codePointAt(0));
       lines.push(slice);
       buffer = buffer.slice(slice.length);
     }
@@ -868,10 +1026,16 @@ function measureBlock(lines, fontSize, context = ctx) {
   return { width, height: Math.max(lineHeight, lines.length * lineHeight), lineHeight };
 }
 
-function fitText(text, maxWidth, maxHeight, context = ctx) {
-  let lo = 12;
-  let hi = 145;
-  let best = { size: 12, lines: wrapText(text, 12, maxWidth, context), lineHeight: 15, height: 15 };
+function fitText(text, maxWidth, maxHeight, context = ctx, minFont = 12, maxFont = 145) {
+  const layout = window.AndroidBridge?.dialogLayout?.(text, Math.round(maxWidth), Math.round(maxHeight),
+    Math.round(minFont), Math.round(maxFont));
+  if (layout) {
+    const [size, lines] = JSON.parse(layout);
+    return { size, lines, lineHeight: Math.round(size * 1.22) };
+  }
+  let lo = minFont;
+  let hi = Math.max(minFont, maxFont);
+  let best = { size: lo, lines: wrapText(text, lo, maxWidth, context), lineHeight: Math.round(lo * 1.22), height: Math.round(lo * 1.22) };
 
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
@@ -887,7 +1051,7 @@ function fitText(text, maxWidth, maxHeight, context = ctx) {
   return best;
 }
 
-function drawSegmentedText(text, x, y, baseColor, bracketColor, context = ctx) {
+function drawSegmentedText(text, x, y, baseColor, bracketColor, context = ctx, shadow = 4) {
   let activeBracket = false;
   let cursor = x;
 
@@ -898,7 +1062,7 @@ function drawSegmentedText(text, x, y, baseColor, bracketColor, context = ctx) {
 
     const color = activeBracket ? bracketColor : baseColor;
     context.fillStyle = "rgba(0, 0, 0, 0.82)";
-    context.fillText(char, cursor + 4, y + 4);
+    context.fillText(char, cursor + shadow, y + shadow);
     context.fillStyle = color;
     context.fillText(char, cursor, y);
     cursor += context.measureText(char).width;
@@ -909,17 +1073,31 @@ function drawSegmentedText(text, x, y, baseColor, bracketColor, context = ctx) {
   }
 }
 
-function drawDialogText(character, context = ctx, preedit = "") {
-  const [x1, y1] = TEXT_TOP_LEFT;
-  const [x2, y2] = TEXT_BOTTOM_RIGHT;
+function drawDialogText(character, context = ctx, preedit = "", theme = BUILT_IN_GAME) {
+  const tr = theme.textRect || { x: TEXT_TOP_LEFT[0], y: TEXT_TOP_LEFT[1], w: TEXT_BOTTOM_RIGHT[0] - TEXT_TOP_LEFT[0], h: TEXT_BOTTOM_RIGHT[1] - TEXT_TOP_LEFT[1] };
+  const x1 = tr.x;
+  const y1 = tr.y;
+  const x2 = tr.x + tr.w;
+  const y2 = tr.y + tr.h;
   const text = (lineText.value + preedit).trim() || " ";
-  const fitted = fitText(text, x2 - x1, y2 - y1, context);
-  const bracketColor = character.key === "anan" ? rgb(character.color) : "rgb(137, 177, 251)";
+  const fitted = fitText(text, Math.max(1, x2 - x1), Math.max(1, y2 - y1), context, theme.minFontSize || 12, theme.maxFontSize || 145);
+  // Text stays on the canvas. The native textarea only handles IME, caret and selection.
+  if (context.canvas === canvas && document.activeElement === lineText) {
+    const ratio = canvas.getBoundingClientRect().width / theme.canvasWidth;
+    lineText.style.fontSize = `${fitted.size * ratio}px`;
+    lineText.style.lineHeight = `${fitted.lineHeight * ratio}px`;
+    lineText.style.lineBreak = text.includes(" ") ? "auto" : "anywhere";
+  }
+  const bracketColor = theme.id === "mahou"
+    ? (character.key === "anan" ? rgb(character.color) : "rgb(137, 177, 251)")
+    : (theme.bracketColor || "#89b1fb");
+  const baseColor = theme.id === "mahou" ? "rgb(255, 255, 255)" : (theme.textColor || "#ffffff");
+  const shadow = theme.id === "mahou" ? 4 : Math.max(2, Math.min(4, fitted.size * 0.045));
   setTextFont(fitted.size, context);
 
   let y = y1;
   for (const line of fitted.lines) {
-    drawSegmentedText(line, x1, y, "rgb(255, 255, 255)", bracketColor, context);
+    drawSegmentedText(line, x1, y, baseColor, bracketColor, context, shadow);
     y += fitted.lineHeight;
     if (y > y2) break;
   }
@@ -952,21 +1130,169 @@ function drawCharacterName(character, context = ctx) {
   }
 }
 
-function roleSource(character, emotionIndex) {
-  if (!character.custom) {
-    return `${character.key}/${character.key} (${emotionIndex}).png`;
-  }
-  const emotion = currentEmotionItem(character);
-  return (emotion && emotion.src) || character.src;
+function drawImageCover2d(context, img, x, y, w, h) {
+  const bw = Math.max(1, img.naturalWidth || img.width);
+  const bh = Math.max(1, img.naturalHeight || img.height);
+  const ratio = Math.max(w / bw, h / bh);
+  const sw = w / ratio;
+  const sh = h / ratio;
+  const sx = Math.max(0, (bw - sw) / 2);
+  const sy = Math.max(0, (bh - sh) / 2);
+  context.drawImage(img, sx, sy, sw, sh, x, y, w, h);
 }
 
-function drawRoleImage(role, character, context = ctx) {
-  if (!character.custom) {
-    context.drawImage(role, 0, ROLE_TOP);
+function drawRmvxaWindow2d(context, skin, x, y, w, h, scale = 2, backOpacity = 0.84, tileOpacity = 0.22, showArrow = true) {
+  if (!skin || (skin.naturalWidth || skin.width) < 128 || (skin.naturalHeight || skin.height) < 128) return;
+  const pad = 4 * scale;
+  const ix = x + pad;
+  const iy = y + pad;
+  const iw = Math.max(1, w - pad * 2);
+  const ih = Math.max(1, h - pad * 2);
+
+  // 1. Background gradient
+  context.save();
+  context.globalAlpha = Math.max(0, Math.min(1, backOpacity));
+  context.imageSmoothingEnabled = true;
+  context.drawImage(skin, 0, 0, 64, 64, ix, iy, iw, ih);
+
+  // 2. Tiled pattern
+  if (tileOpacity > 0.01) {
+    context.beginPath();
+    context.rect(ix, iy, iw, ih);
+    context.clip();
+    context.globalAlpha = Math.max(0, Math.min(1, backOpacity * tileOpacity));
+    context.imageSmoothingEnabled = false;
+    const ts = 64 * scale;
+    for (let ty = iy; ty < iy + ih; ty += ts) {
+      for (let tx = ix; tx < ix + iw; tx += ts) {
+        context.drawImage(skin, 0, 64, 64, 64, tx, ty, ts, ts);
+      }
+    }
+  }
+  context.restore();
+
+  // 3. 9-slice border frame
+  context.save();
+  context.imageSmoothingEnabled = false;
+  const c = 16 * scale;
+  const e = 32 * scale;
+  const midW = Math.max(0, w - 2 * c);
+  const midH = Math.max(0, h - 2 * c);
+
+  if (midW > 0) {
+    context.save();
+    context.beginPath();
+    context.rect(x + c, y, midW, c);
+    context.clip();
+    for (let tx = x + c; tx < x + w - c; tx += e) context.drawImage(skin, 80, 0, 32, 16, tx, y, e, c);
+    context.restore();
+
+    context.save();
+    context.beginPath();
+    context.rect(x + c, y + h - c, midW, c);
+    context.clip();
+    for (let tx = x + c; tx < x + w - c; tx += e) context.drawImage(skin, 80, 48, 32, 16, tx, y + h - c, e, c);
+    context.restore();
+  }
+  if (midH > 0) {
+    context.save();
+    context.beginPath();
+    context.rect(x, y + c, c, midH);
+    context.clip();
+    for (let ty = y + c; ty < y + h - c; ty += e) context.drawImage(skin, 64, 16, 16, 32, x, ty, c, e);
+    context.restore();
+
+    context.save();
+    context.beginPath();
+    context.rect(x + w - c, y + c, c, midH);
+    context.clip();
+    for (let ty = y + c; ty < y + h - c; ty += e) context.drawImage(skin, 112, 16, 16, 32, x + w - c, ty, c, e);
+    context.restore();
+  }
+  context.drawImage(skin, 64, 0, 16, 16, x, y, c, c);
+  context.drawImage(skin, 112, 0, 16, 16, x + w - c, y, c, c);
+  context.drawImage(skin, 64, 48, 16, 16, x, y + h - c, c, c);
+  context.drawImage(skin, 112, 48, 16, 16, x + w - c, y + h - c, c, c);
+
+  if (showArrow) {
+    const aw = 16 * scale;
+    context.drawImage(skin, 96, 64, 16, 16, x + w / 2 - aw / 2, y + h - 12 * scale, aw, aw);
+  }
+  context.restore();
+}
+
+function drawFrameForTheme2d(context, skin, theme) {
+  if (!theme || theme.frameMode === "baked" || !skin) return;
+  const fr = theme.frameRect;
+  if (theme.frameMode === "overlay") {
+    context.drawImage(skin, fr.x, fr.y, fr.w, fr.h);
+  } else if (theme.frameMode === "rmvxa_windowskin") {
+    drawRmvxaWindow2d(context, skin, fr.x, fr.y, fr.w, fr.h, theme.windowScale, theme.backOpacity, theme.tileOpacity, theme.showPauseArrow);
+  }
+}
+
+function drawThemedName2d(context, skin, theme, character) {
+  if (!theme || theme.nameStyle === "none") return;
+  if (theme.nameStyle === "blocks") {
+    drawCharacterName(character, context);
     return;
   }
-  const fit = character.fit || { x: 0, y: ROLE_TOP, w: 720, h: 700 };
-  context.drawImage(role, Number.isFinite(Number(fit.x)) ? Number(fit.x) : 0, Number.isFinite(Number(fit.y)) ? Number(fit.y) : ROLE_TOP, Number(fit.w) || 720, Number(fit.h) || 700);
+  const displayName = (character && character.name) || "";
+  if (!displayName.trim()) return;
+  const nb = theme.nameBox;
+  const fontSize = nb.fontSize || 36;
+  setTextFont(fontSize, context);
+  const textW = context.measureText(displayName).width;
+  const nw = Math.max(nb.h * 1.4, textW + nb.padX * 2);
+  if (theme.nameStyle === "window_box" && skin && theme.frameMode === "rmvxa_windowskin") {
+    drawRmvxaWindow2d(context, skin, nb.x, nb.y, nw, nb.h, theme.windowScale, Math.min(1, theme.backOpacity + 0.05), theme.tileOpacity * 0.8, false);
+  } else {
+    context.save();
+    context.fillStyle = "rgba(20, 20, 28, 0.83)";
+    context.beginPath();
+    if (context.roundRect) context.roundRect(nb.x, nb.y, nw, nb.h, 12);
+    else context.rect(nb.x, nb.y, nw, nb.h);
+    context.fill();
+    context.restore();
+  }
+  const tx = nb.x + (nw - textW) / 2;
+  const ty = nb.y + (nb.h - fontSize) / 2;
+  const shadow = Math.max(2, Math.round(fontSize * 0.06));
+  setTextFont(fontSize, context);
+  context.fillStyle = "rgb(0, 0, 0)";
+  context.fillText(displayName, tx + shadow, ty + shadow);
+  context.fillStyle = nb.color || "#ffd2dc";
+  context.fillText(displayName, tx, ty);
+}
+
+function roleSource(character, emotionIndex) {
+  return character.emotionItems?.[emotionIndex - 1]?.src || character.src
+    || `${character.key}/${character.key} (${emotionIndex}).png`;
+}
+
+function drawRoleImage(role, character, context = ctx, theme = BUILT_IN_GAME) {
+  if (!theme || theme.id === "mahou") {
+    if (!character.custom) {
+      context.drawImage(role, 0, ROLE_TOP);
+      return;
+    }
+    const fit = character.fit || { x: 0, y: ROLE_TOP, w: 720, h: 700 };
+    context.drawImage(role, Number.isFinite(Number(fit.x)) ? Number(fit.x) : 0, Number.isFinite(Number(fit.y)) ? Number(fit.y) : ROLE_TOP, Number(fit.w) || 720, Number(fit.h) || 700);
+    return;
+  }
+  const rr = theme.roleRect;
+  const bw = Math.max(1, role.naturalWidth || role.width);
+  const bh = Math.max(1, role.naturalHeight || role.height);
+  if (theme.roleFit === "cover") {
+    drawImageCover2d(context, role, rr.x, rr.y, rr.w, rr.h);
+  } else if (theme.roleFit === "stretch") {
+    context.drawImage(role, rr.x, rr.y, rr.w, rr.h);
+  } else {
+    const ratio = Math.min(rr.w / bw, rr.h / bh);
+    const dw = bw * ratio;
+    const dh = bh * ratio;
+    context.drawImage(role, rr.x + (rr.w - dw) / 2, rr.y + (rr.h - dh) / 2, dw, dh);
+  }
 }
 
 function ensureFont() {
@@ -976,21 +1302,30 @@ function ensureFont() {
 
 async function render(options = {}) {
   const token = ++renderToken;
+  const theme = currentGame();
+  const cw = theme.canvasWidth;
+  const ch = theme.canvasHeight;
   const targetCanvas = options.targetCanvas || canvas;
-  const requestedWidth = options.targetWidth || (targetCanvas === canvas ? getPreviewRenderWidth() : CANVAS_WIDTH);
-  const targetWidth = Math.max(1, Math.min(CANVAS_WIDTH, Math.round(requestedWidth)));
-  const targetHeight = Math.round(CANVAS_HEIGHT * targetWidth / CANVAS_WIDTH);
-  const scale = targetWidth / CANVAS_WIDTH;
+  const requestedWidth = options.targetWidth || (targetCanvas === canvas ? getPreviewRenderWidth(cw) : cw);
+  const targetWidth = Math.max(1, Math.min(cw, Math.round(requestedWidth)));
+  const targetHeight = Math.max(1, Math.round(ch * targetWidth / cw));
+  const scale = targetWidth / cw;
   const character = currentCharacter();
   const backgroundItem = currentBackground();
   const emotionIndex = Number(emotionSelect.value) || 1;
+  const needSkin = theme.frameMode !== "baked" && Boolean(theme.src);
 
   try {
-    const [backgroundImage, role] = await Promise.all([
+    const tasks = [
       loadImage(backgroundItem.src),
       loadImage(roleSource(character, emotionIndex)),
       ensureFont(),
-    ]);
+    ];
+    if (needSkin) tasks.push(loadImage(theme.src));
+    const results = await Promise.all(tasks);
+    const backgroundImage = results[0];
+    const role = results[1];
+    const skinImage = needSkin ? results[3] : null;
     if (token !== renderToken) return false;
     if (targetCanvas.width !== targetWidth || targetCanvas.height !== targetHeight) {
       targetCanvas.width = targetWidth;
@@ -1001,15 +1336,20 @@ async function render(options = {}) {
     context.setTransform(scale, 0, 0, scale, 0, 0);
     context.imageSmoothingEnabled = true;
     context.imageSmoothingQuality = "high";
-    context.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+    context.clearRect(0, 0, cw, ch);
     context.fillStyle = "#111218";
-    context.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-    context.drawImage(backgroundImage, 0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-    drawRoleImage(role, character, context);
-    const editingInline = (lineText.classList.contains("inline-line-text") && document.activeElement === lineText)
-      || Boolean(window.isImeDraftEditing?.());
-    if (options.forceDialogText || !editingInline) drawDialogText(character, context, options.forceDialogText ? "" : window.imePreedit);
-    drawCharacterName(character, context);
+    context.fillRect(0, 0, cw, ch);
+    if (theme.frameMode === "baked") {
+      context.drawImage(backgroundImage, 0, 0, cw, ch);
+    } else {
+      drawImageCover2d(context, backgroundImage, 0, 0, cw, ch);
+    }
+    const behindFrame = theme.roleLayer === "behind_frame";
+    if (behindFrame) drawRoleImage(role, character, context, theme);
+    drawFrameForTheme2d(context, skinImage, theme);
+    if (!behindFrame) drawRoleImage(role, character, context, theme);
+    drawDialogText(character, context, options.forceDialogText ? "" : window.imePreedit, theme);
+    drawThemedName2d(context, skinImage, theme, character);
     return true;
   } catch (error) {
     if (token !== renderToken) return false;
@@ -1021,20 +1361,20 @@ async function render(options = {}) {
     if (context) {
       context.setTransform(scale, 0, 0, scale, 0, 0);
       context.fillStyle = "#111218";
-      context.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+      context.fillRect(0, 0, cw, ch);
       context.fillStyle = "#fff";
-      context.font = "48px sans-serif";
-      context.fillText("素材无法加载，请重新选择", 60, 80);
+      context.font = `${Math.max(24, Math.round(cw * 0.024))}px sans-serif`;
+      context.fillText("素材无法加载，请重新选择", 40, 80);
     }
     return false;
   }
 }
 
-function getPreviewRenderWidth() {
+function getPreviewRenderWidth(maxCanvasWidth = CANVAS_WIDTH) {
   const cssWidth = canvas.clientWidth;
-  if (!cssWidth) return previewRenderWidth;
+  if (!cssWidth) return Math.min(previewRenderWidth, maxCanvasWidth);
   const pixelRatio = Math.min(2, Math.max(1, Number(window.devicePixelRatio) || 1));
-  previewRenderWidth = Math.max(360, Math.min(CANVAS_WIDTH, PREVIEW_MAX_WIDTH, Math.round(cssWidth * pixelRatio)));
+  previewRenderWidth = Math.max(360, Math.min(maxCanvasWidth, PREVIEW_MAX_WIDTH, Math.round(cssWidth * pixelRatio)));
   return previewRenderWidth;
 }
 
@@ -1354,6 +1694,7 @@ function ensureAssetModal() {
       <button type="button" data-tab="background" class="active">背景</button>
       <button type="button" data-tab="character">角色</button>
       <button type="button" data-tab="emotion">表情</button>
+      <button type="button" data-tab="theme">风格</button>
     </div>
     <div class="asset-content"></div>
   `;
@@ -1432,6 +1773,7 @@ function renderAssetManager(options = {}) {
   if (currentAssetTab === "background") renderBackgroundManager(content);
   if (currentAssetTab === "character") renderCharacterManager(content);
   if (currentAssetTab === "emotion") renderEmotionManager(content);
+  if (currentAssetTab === "theme") renderThemeManager(content);
   if (options.resetScroll) content.scrollTop = 0;
   markAssetSelection();
   if (pendingAssetScrollId) {
@@ -1449,7 +1791,8 @@ function markAssetSelection(event) {
   const character = currentCharacter();
   const selected = currentAssetTab === "background" ? backgroundSelect.value
     : currentAssetTab === "character" ? characterSelect.value
-      : character.custom ? currentEmotionItem(character)?.id : `${character.key}-${emotionSelect.value}`;
+      : currentAssetTab === "theme" ? currentGame().id
+        : character.custom ? currentEmotionItem(character)?.id : `${character.key}-${emotionSelect.value}`;
   modal.querySelectorAll(".asset-card").forEach((card) => {
     const active = card.dataset.assetId === selected;
     card.classList.toggle("is-selected", active);
@@ -1458,6 +1801,42 @@ function markAssetSelection(event) {
   });
 }
 window.addEventListener("generatorchange", markAssetSelection);
+
+function renderThemeManager(content) {
+  const items = gameItems();
+  content.innerHTML = `
+    <div class="asset-actions">
+      <button type="button" data-import-pack>导入游戏风格包 (.mahou-backup)</button>
+    </div>
+    <div class="asset-grid"></div>
+  `;
+  content.querySelector("[data-import-pack]").addEventListener("click", startAssetRestore);
+  const grid = content.querySelector(".asset-grid");
+  for (const item of items) {
+    const card = document.createElement("article");
+    card.className = "asset-card character";
+    card.dataset.assetId = item.id;
+    const previewSrc = item.src || "background/c1.png";
+    card.innerHTML = `
+      <img src="${escapeHtml(previewSrc)}" alt="${escapeHtml(item.label)}" loading="lazy">
+      <strong>${escapeHtml(item.label)}</strong>
+      <small style="color:var(--muted);font-size:11px">${item.canvasWidth}×${item.canvasHeight} · ${item.custom ? item.frameMode : "内置"}</small>
+      <div class="card-actions">
+        <button type="button" data-use>使用</button>
+        ${item.custom ? '<button type="button" data-delete class="danger">删除</button>' : ""}
+      </div>
+    `;
+    card.querySelector("[data-use]").addEventListener("click", () => {
+      selectGame(item.id);
+      markAssetSelection();
+      showAppNotice(`已切换到「${item.label}」`);
+    });
+    card.querySelector("[data-delete]")?.addEventListener("click", () => {
+      deleteAssetWithConfirm("theme", item.id, item.label);
+    });
+    grid.appendChild(card);
+  }
+}
 
 function renderBackgroundManager(content) {
   const items = backgroundItems();
@@ -1522,7 +1901,7 @@ function renderCharacterManager(content) {
   content.querySelector("[data-scroll-top]").addEventListener("click", () => content.scrollTo({ top: 0, behavior: "smooth" }));
   const grid = content.querySelector(".asset-grid");
   for (const item of items) {
-    const imageSrc = item.custom ? item.src : `${item.key}/${item.key} (1).png`;
+    const imageSrc = item.src || roleSource(item, 1);
     const card = document.createElement("article");
     card.className = "asset-card character";
     if ((item.id || item.key) === pendingAssetHighlightId) card.classList.add("is-highlighted");
@@ -1568,8 +1947,8 @@ function renderEmotionManager(content) {
       card.className = "asset-card emotion";
       card.dataset.assetId = `${character.key}-${index}`;
       card.innerHTML = `
-        <img src="${character.key}/${character.key} (${index}).png" alt="表情 ${index}">
-        <strong>表情 ${index}</strong>
+        <img src="${escapeHtml(roleSource(character, index))}" alt="表情 ${index}" loading="lazy">
+        <strong>${escapeHtml(character.emotionItems?.[index - 1]?.label || `表情 ${index}`)}</strong>
         <div class="card-actions"><button type="button" data-use>使用</button><button type="button" disabled>内置</button></div>
       `;
       card.querySelector("[data-use]").addEventListener("click", () => {
@@ -1688,11 +2067,13 @@ async function deleteAssetWithConfirm(kind, id, label) {
   showAppNotice(`已删除「${label}」`);
 }
 
-function reloadAndRefreshSelections(preferredCharacter = characterSelect.value, preferredBackground = backgroundSelect.value) {
+function reloadAndRefreshSelections(preferredCharacter = characterSelect.value, preferredBackground = backgroundSelect.value, preferredGame = activeGameKey) {
   reloadAssets();
+  activeGameKey = normalizeGameKey(preferredGame);
   refreshCharacterOptions(preferredCharacter);
   refreshBackgroundOptions(preferredBackground);
   updateEmotionOptions(emotionSelect.value);
+  syncPreviewStageGeometry();
   saveGeneratorState();
 }
 
@@ -1782,9 +2163,9 @@ function openImageEditor(kind, ownerId, dataUrl) {
   setEditorCanvasSize(editor, state);
   editor.querySelector("[data-editor-title]").textContent = kind === "background" ? "裁切背景" : "定位角色/表情";
   editor.querySelector("[data-editor-name]").value = kind === "background"
-    ? `自定义背景 ${assetState.backgrounds.length + 1}`
+    ? `自定义背景 ${backgroundItems().filter(item => item.custom).length + 1}`
     : kind === "character"
-      ? `自定义角色 ${assetState.characters.length + 1}`
+      ? `自定义角色 ${characterItems().filter(item => item.custom).length + 1}`
       : `表情 ${assetState.emotions.filter((item) => item.ownerId === ownerId).length + 1}`;
   openOverlay(editor, "crop");
   loadStandaloneImage(dataUrl).then((img) => {
@@ -1931,11 +2312,12 @@ async function saveEditorAsset() {
   saveButton.disabled = true;
   const name = editor.querySelector("[data-editor-name]").value.trim() || "自定义素材";
   const output = document.createElement("canvas");
+  const activeTheme = currentGame();
   if (state.kind === "background") {
-    output.width = CANVAS_WIDTH;
-    output.height = CANVAS_HEIGHT;
+    output.width = activeTheme.canvasWidth;
+    output.height = activeTheme.canvasHeight;
     const out = output.getContext("2d");
-    out.scale(CANVAS_WIDTH / 1000, CANVAS_HEIGHT / 326);
+    out.scale(activeTheme.canvasWidth / 1000, activeTheme.canvasHeight / 326);
     out.drawImage(state.image, state.x, state.y, state.image.naturalWidth * state.scale, state.image.naturalHeight * state.scale);
   } else {
     output.width = 720;
@@ -1960,6 +2342,9 @@ async function saveEditorAsset() {
     ownerId: state.ownerId || "",
     order: Date.now(),
   };
+  if (state.kind === "background" || state.kind === "character") {
+    metadata.gameId = activeTheme.id === "mahou" ? "" : activeTheme.id;
+  }
   if (state.kind === "character") {
     metadata.fit = { x: 0, y: ROLE_TOP, w: 720, h: 700 };
     metadata.nameBlocks = [{ id: uid("name"), text: name, x: 759, y: 73, size: 150, color: "#ffffff" }];

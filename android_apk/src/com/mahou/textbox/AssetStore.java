@@ -12,6 +12,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -22,10 +23,12 @@ import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.zip.ZipEntry;
@@ -47,6 +50,10 @@ public final class AssetStore {
     private static final int MAX_NAME_TEXT_LENGTH = 80;
     private static final String ROOT_DIR = "assets";
     private static final String MANIFEST_FILE = "manifest.json";
+    private static final String[] ASSET_ARRAYS = {"backgrounds", "characters", "emotions", "themes"};
+    private static JSONObject bundled;
+    private static JSONObject cachedCatalog;
+    private static volatile long catalogRevision;
 
     private AssetStore() {
     }
@@ -56,6 +63,99 @@ public final class AssetStore {
         manifest.put("usedBytes", totalAssetBytes(rootDir(context)));
         manifest.put("maxBytes", MAX_TOTAL_ASSET_BYTES);
         return manifest.toString();
+    }
+
+    private static JSONObject bundledAssets(Context context) throws IOException, JSONException {
+        if (bundled == null) {
+            try (InputStream input = context.getAssets().open("packs/bs2/manifest.json")) {
+                bundled = new JSONObject(new String(readAllBytes(input, MAX_MANIFEST_BYTES), StandardCharsets.UTF_8));
+            } catch (FileNotFoundException noLocalPack) {
+                // Public builds ship without the optional local artwork.
+                bundled = emptyManifest();
+            }
+        }
+        return bundled;
+    }
+
+    // Only remove identical imports from this in-memory view. A changed expression keeps
+    // the whole character group together, including its original order and ownership.
+    private static void hideBundledCopies(JSONObject local, JSONObject pack) throws JSONException {
+        Map<String, JSONObject> originals = new HashMap<>();
+        for (String name : ASSET_ARRAYS) {
+            JSONArray items = pack.getJSONArray(name);
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.getJSONObject(i);
+                originals.put(item.getString("id"), item);
+            }
+        }
+        Set<String> edited = new HashSet<>();
+        Set<String> present = new HashSet<>();
+        for (String name : ASSET_ARRAYS) {
+            JSONArray items = local.getJSONArray(name);
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.getJSONObject(i);
+                String id = item.getString("id");
+                present.add(id);
+                JSONObject original = originals.get(id);
+                if (original == null || !samePackItem(original, item)) {
+                    edited.add("emotions".equals(name) ? item.getString("ownerId") : id);
+                }
+            }
+        }
+        for (JSONObject item : originals.values()) {
+            if ("emotion".equals(item.getString("kind")) && !present.contains(item.getString("id"))) {
+                edited.add(item.getString("ownerId"));
+            }
+        }
+        for (String name : ASSET_ARRAYS) {
+            JSONArray items = local.getJSONArray(name);
+            for (int i = items.length() - 1; i >= 0; i--) {
+                JSONObject item = items.getJSONObject(i);
+                String key = item.getString("emotions".equals(name) ? "ownerId" : "id");
+                if (!edited.contains(key)) items.remove(i);
+            }
+        }
+    }
+
+    private static boolean samePackItem(JSONObject original, JSONObject item) throws JSONException {
+        for (Iterator<String> keys = original.keys(); keys.hasNext();) {
+            String key = keys.next();
+            if ("path".equals(key) || "src".equals(key) || "custom".equals(key)) continue;
+            if (!original.getString(key).equals(item.optString(key))) return false;
+        }
+        return true;
+    }
+
+    static long catalogRevision() { return catalogRevision; }
+
+    private static void invalidateCatalog() {
+        cachedCatalog = null;
+        catalogRevision++;
+    }
+
+    // Shared read-only snapshot. Only successful writes invalidate the merged catalog.
+    static synchronized JSONObject displayCatalog(Context context) throws IOException, JSONException {
+        if (cachedCatalog != null) return cachedCatalog;
+        JSONObject local = readManifest(context);
+        JSONObject pack = bundledAssets(context);
+        hideBundledCopies(local, pack);
+        Set<String> overrides = new HashSet<>();
+        for (String name : ASSET_ARRAYS) {
+            JSONArray items = local.getJSONArray(name);
+            for (int i = 0; i < items.length(); i++) overrides.add(items.getJSONObject(i).getString("id"));
+            JSONArray combined = new JSONArray();
+            JSONArray builtIns = pack.getJSONArray(name);
+            for (int i = 0; i < builtIns.length(); i++) {
+                JSONObject item = builtIns.getJSONObject(i);
+                if (!overrides.contains(item.getString("id")) && !overrides.contains(item.optString("ownerId"))) {
+                    combined.put(item);
+                }
+            }
+            for (int i = 0; i < items.length(); i++) combined.put(items.get(i));
+            local.put(name, combined);
+        }
+        cachedCatalog = local;
+        return cachedCatalog;
     }
 
     public static synchronized String getAppInfo(Context context) throws IOException, JSONException {
@@ -159,7 +259,7 @@ public final class AssetStore {
             throws IOException, JSONException {
         JSONObject patch = parseMetadata(metadataJson);
         JSONObject manifest = readManifestSnapshot(context);
-        for (String name : new String[]{"backgrounds", "characters", "emotions"}) {
+        for (String name : ASSET_ARRAYS) {
             JSONArray array = manifest.getJSONArray(name);
             int index = findIndex(array, id);
             if (index < 0) {
@@ -181,6 +281,7 @@ public final class AssetStore {
     public static synchronized String exportBackup(Context context, OutputStream output, String settingsJson)
             throws IOException, JSONException {
         JSONObject manifest = readManifestSnapshot(context);
+        hideBundledCopies(manifest, bundledAssets(context));
         validateCatalog(manifest);
         manifestBytes(manifest);
         JSONObject backup = new JSONObject()
@@ -194,7 +295,7 @@ public final class AssetStore {
         List<File> files = new ArrayList<>();
         List<String> entries = new ArrayList<>();
         long totalBytes = 0;
-        for (String name : new String[]{"backgrounds", "characters", "emotions"}) {
+        for (String name : ASSET_ARRAYS) {
             JSONArray source = manifest.getJSONArray(name);
             JSONArray target = new JSONArray();
             String kind = singularName(name);
@@ -286,7 +387,7 @@ public final class AssetStore {
             Set<String> incomingFiles = new HashSet<>();
             List<AssetChange> changes = new ArrayList<>();
 
-            for (String name : new String[]{"backgrounds", "characters", "emotions"}) {
+            for (String name : ASSET_ARRAYS) {
                 JSONArray incoming = backup.getJSONArray(name);
                 JSONArray destination = mergedManifest.getJSONArray(name);
                 String kind = singularName(name);
@@ -444,6 +545,17 @@ public final class AssetStore {
             throw new IOException("只有表情素材可以设置所属角色");
         }
         item.put("ownerId", owner);
+        String gameId = boundedString(item, "gameId", "", 128);
+        if (!gameId.isEmpty()) {
+            gameId = requireId(gameId);
+        }
+        if ("background".equals(kind) || "character".equals(kind)) {
+            item.put("gameId", gameId);
+        }
+        if ("theme".equals(kind)) {
+            normalizeThemeMetadata(item);
+            return;
+        }
         if (!"character".equals(kind)) {
             if (item.has("fit") || item.has("nameBlocks")) {
                 throw new IOException("只有角色素材可以设置定位和姓名字块");
@@ -452,10 +564,10 @@ public final class AssetStore {
         }
         JSONObject fit = item.has("fit") ? item.optJSONObject("fit") : new JSONObject();
         if (fit == null) throw new IOException("角色定位必须是对象");
-        fit.put("x", boundedNumber(fit, "x", 0, 0, 2560));
-        fit.put("y", boundedNumber(fit, "y", 134, 0, 834));
-        fit.put("w", boundedNumber(fit, "w", 720, 1, 2560));
-        fit.put("h", boundedNumber(fit, "h", 700, 1, 834));
+        fit.put("x", boundedNumber(fit, "x", 0, 0, 4096));
+        fit.put("y", boundedNumber(fit, "y", 134, 0, 4096));
+        fit.put("w", boundedNumber(fit, "w", 720, 1, 4096));
+        fit.put("h", boundedNumber(fit, "h", 700, 1, 4096));
         item.put("fit", fit);
         JSONArray blocks = item.has("nameBlocks") ? item.optJSONArray("nameBlocks")
                 : new JSONArray().put(new JSONObject().put("text", label));
@@ -470,8 +582,8 @@ public final class AssetStore {
             if (!blockIds.add(blockId)) throw new IOException("姓名字块 ID 重复");
             block.put("id", blockId);
             block.put("text", boundedString(block, "text", "", MAX_NAME_TEXT_LENGTH));
-            block.put("x", boundedNumber(block, "x", 759, 0, 2560));
-            block.put("y", boundedNumber(block, "y", 73, 0, 834));
+            block.put("x", boundedNumber(block, "x", 759, 0, 4096));
+            block.put("y", boundedNumber(block, "y", 73, 0, 4096));
             block.put("size", boundedNumber(block, "size", 150, 20, 400));
             String color = boundedString(block, "color", "#ffffff", 7);
             if (!color.matches("#[A-Fa-f0-9]{6}")) throw new IOException("姓名字块颜色无效");
@@ -480,8 +592,71 @@ public final class AssetStore {
         item.put("nameBlocks", blocks);
     }
 
+    private static void normalizeThemeMetadata(JSONObject item) throws IOException, JSONException {
+        int cw = (int) Math.round(boundedNumber(item, "canvasWidth", 1280, 320, 4096));
+        int ch = (int) Math.round(boundedNumber(item, "canvasHeight", 960, 200, 4096));
+        item.put("canvasWidth", cw);
+        item.put("canvasHeight", ch);
+        String frameMode = boundedString(item, "frameMode", "overlay", 32);
+        if (!"baked".equals(frameMode) && !"overlay".equals(frameMode) && !"rmvxa_windowskin".equals(frameMode)) {
+            throw new IOException("不支持的对话框皮肤模式：" + frameMode);
+        }
+        item.put("frameMode", frameMode);
+        String roleLayer = boundedString(item, "roleLayer", "above_frame", 32);
+        if (!"above_frame".equals(roleLayer) && !"behind_frame".equals(roleLayer)) {
+            throw new IOException("不支持的立绘层级：" + roleLayer);
+        }
+        item.put("roleLayer", roleLayer);
+        String roleFit = boundedString(item, "roleFit", "contain", 32);
+        if (!"contain".equals(roleFit) && !"cover".equals(roleFit) && !"stretch".equals(roleFit)) {
+            throw new IOException("不支持的立绘缩放模式：" + roleFit);
+        }
+        item.put("roleFit", roleFit);
+        item.put("windowScale", boundedNumber(item, "windowScale", 2, 1, 8));
+        item.put("backOpacity", boundedNumber(item, "backOpacity", 0.84, 0, 1));
+        item.put("tileOpacity", boundedNumber(item, "tileOpacity", 0.22, 0, 1));
+        item.put("showPauseArrow", item.optBoolean("showPauseArrow", true));
+        item.put("frameRect", normalizeRect(item.optJSONObject("frameRect"), 0, ch - 240, cw, 240, cw, ch));
+        item.put("roleRect", normalizeRect(item.optJSONObject("roleRect"), 24, ch - 216, 192, 192, cw, ch));
+        item.put("textRect", normalizeRect(item.optJSONObject("textRect"), 248, ch - 192, Math.max(100, cw - 280), 164, cw, ch));
+        item.put("minFontSize", boundedNumber(item, "minFontSize", 16, 10, 200));
+        item.put("maxFontSize", boundedNumber(item, "maxFontSize", 48, 12, 300));
+        String textColor = boundedString(item, "textColor", "#ffffff", 7);
+        if (!textColor.matches("#[A-Fa-f0-9]{6}")) throw new IOException("主题文字颜色无效");
+        item.put("textColor", textColor);
+        String bracketColor = boundedString(item, "bracketColor", "#89b1fb", 7);
+        if (!bracketColor.matches("#[A-Fa-f0-9]{6}")) throw new IOException("主题强调颜色无效");
+        item.put("bracketColor", bracketColor);
+        String nameStyle = boundedString(item, "nameStyle", "window_box", 32);
+        if (!"blocks".equals(nameStyle) && !"window_box".equals(nameStyle) && !"pill".equals(nameStyle) && !"none".equals(nameStyle)) {
+            throw new IOException("不支持的名字框样式：" + nameStyle);
+        }
+        item.put("nameStyle", nameStyle);
+        JSONObject nb = item.optJSONObject("nameBox");
+        if (nb == null) nb = new JSONObject();
+        nb.put("x", boundedNumber(nb, "x", 232, 0, cw));
+        nb.put("y", boundedNumber(nb, "y", Math.max(0, ch - 272), 0, ch));
+        nb.put("h", boundedNumber(nb, "h", 84, 20, 400));
+        nb.put("padX", boundedNumber(nb, "padX", 30, 4, 200));
+        nb.put("fontSize", boundedNumber(nb, "fontSize", 36, 12, 200));
+        String nameColor = boundedString(nb, "color", "#ffd2dc", 7);
+        if (!nameColor.matches("#[A-Fa-f0-9]{6}")) throw new IOException("名字框颜色无效");
+        nb.put("color", nameColor);
+        item.put("nameBox", nb);
+    }
+
+    private static JSONObject normalizeRect(JSONObject rect, double dx, double dy, double dw, double dh, int cw, int ch)
+            throws IOException, JSONException {
+        JSONObject out = rect == null ? new JSONObject() : rect;
+        out.put("x", boundedNumber(out, "x", Math.max(0, dx), 0, cw));
+        out.put("y", boundedNumber(out, "y", Math.max(0, dy), 0, ch));
+        out.put("w", boundedNumber(out, "w", Math.max(1, dw), 1, cw));
+        out.put("h", boundedNumber(out, "h", Math.max(1, dh), 1, ch));
+        return out;
+    }
+
     private static void ensureImportArrays(JSONObject manifest) throws IOException, JSONException {
-        for (String name : new String[]{"backgrounds", "characters", "emotions"}) {
+        for (String name : ASSET_ARRAYS) {
             if (!manifest.has(name)) manifest.put(name, new JSONArray());
             else if (manifest.optJSONArray(name) == null) throw new IOException("素材列表必须是数组：" + name);
         }
@@ -491,7 +666,7 @@ public final class AssetStore {
         ensureImportArrays(manifest);
         Set<String> ids = new HashSet<>();
         Set<String> owners = new HashSet<>();
-        for (String name : new String[]{"backgrounds", "characters", "emotions"}) {
+        for (String name : ASSET_ARRAYS) {
             JSONArray array = manifest.getJSONArray(name);
             for (int i = 0; i < array.length(); i++) {
                 JSONObject item = array.optJSONObject(i);
@@ -567,6 +742,7 @@ public final class AssetStore {
             if (totalAssetBytes(staged) > MAX_TOTAL_ASSET_BYTES) throw new IOException("素材总量不能超过 200 MB");
             writeManifestFile(staged, manifest);
             commitImportedTree(root, staged, rollback);
+            invalidateCatalog();
             notifyAssetsChanged(context);
         } finally {
             deleteRecursively(staged);
@@ -588,7 +764,7 @@ public final class AssetStore {
         boolean changed = manifest.optInt("version", 1) != MANIFEST_VERSION;
         File root = rootDir(context);
         List<File[]> moves = new ArrayList<>();
-        for (String name : new String[]{"backgrounds", "characters", "emotions"}) {
+        for (String name : ASSET_ARRAYS) {
             JSONArray array = manifest.getJSONArray(name);
             String kind = singularName(name);
             for (int i = 0; i < array.length(); i++) {
@@ -688,7 +864,7 @@ public final class AssetStore {
 
     private static void copyAssetTree(File sourceRoot, File targetRoot) throws IOException {
         ensureDirectory(targetRoot);
-        for (String name : new String[]{"backgrounds", "characters", "emotions"}) {
+        for (String name : ASSET_ARRAYS) {
             File source = new File(sourceRoot, name);
             File target = new File(targetRoot, name);
             if (source.isDirectory()) {
@@ -717,6 +893,7 @@ public final class AssetStore {
 
     private static void writeManifest(Context context, JSONObject manifest) throws IOException {
         writeManifestFile(rootDir(context), manifest);
+        invalidateCatalog();
     }
 
     private static void writeManifestFile(File root, JSONObject manifest) throws IOException {
@@ -810,11 +987,12 @@ public final class AssetStore {
                 .put("version", MANIFEST_VERSION)
                 .put("backgrounds", new JSONArray())
                 .put("characters", new JSONArray())
-                .put("emotions", new JSONArray());
+                .put("emotions", new JSONArray())
+                .put("themes", new JSONArray());
     }
 
     private static void ensureArrays(JSONObject manifest) throws JSONException {
-        for (String name : new String[]{"backgrounds", "characters", "emotions"}) {
+        for (String name : ASSET_ARRAYS) {
             if (!manifest.has(name) || manifest.optJSONArray(name) == null) {
                 manifest.put(name, new JSONArray());
             }
@@ -826,6 +1004,7 @@ public final class AssetStore {
             case "background": return "backgrounds";
             case "character": return "characters";
             case "emotion": return "emotions";
+            case "theme": return "themes";
             default: throw new IOException("素材类型无效");
         }
     }
@@ -837,12 +1016,14 @@ public final class AssetStore {
     private static String directoryNameUnchecked(String kind) {
         if ("background".equals(kind)) return "backgrounds";
         if ("character".equals(kind)) return "characters";
+        if ("theme".equals(kind)) return "themes";
         return "emotions";
     }
 
     private static String singularName(String arrayName) {
         if ("backgrounds".equals(arrayName)) return "background";
         if ("characters".equals(arrayName)) return "character";
+        if ("themes".equals(arrayName)) return "theme";
         return "emotion";
     }
 
@@ -910,7 +1091,8 @@ public final class AssetStore {
     private static long totalAssetBytes(File root) {
         return directoryBytes(new File(root, "backgrounds"))
                 + directoryBytes(new File(root, "characters"))
-                + directoryBytes(new File(root, "emotions"));
+                + directoryBytes(new File(root, "emotions"))
+                + directoryBytes(new File(root, "themes"));
     }
 
     private static long directoryBytes(File file) {
@@ -941,8 +1123,13 @@ public final class AssetStore {
 
     private static byte[] readAllBytes(File file, long limit) throws IOException {
         if (file.length() > limit) throw new IOException("文件过大");
-        try (FileInputStream input = new FileInputStream(file);
-             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+        try (FileInputStream input = new FileInputStream(file)) {
+            return readAllBytes(input, limit);
+        }
+    }
+
+    private static byte[] readAllBytes(InputStream input, long limit) throws IOException {
+        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192];
             long total = 0;
             int read;
@@ -1029,7 +1216,7 @@ public final class AssetStore {
     private static boolean isSafeEntry(String name) {
         return name != null && !name.isEmpty() && !name.startsWith("/") && !name.contains("\\")
                 && !name.contains("../") && !name.contains("/..")
-                && ("backup.json".equals(name) || name.matches("assets/(background|character|emotion)/[A-Za-z0-9._-]+\\.(png|jpg)"));
+                && ("backup.json".equals(name) || name.matches("assets/(background|character|emotion|theme)/[A-Za-z0-9._-]+\\.(png|jpg)"));
     }
 
     private static JSONObject parseObjectOrEmpty(String json) {

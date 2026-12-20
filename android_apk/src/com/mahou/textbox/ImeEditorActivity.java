@@ -304,13 +304,17 @@ public class ImeEditorActivity extends Activity {
     }
 
     private final class EditorBridge {
+        @JavascriptInterface public String dialogLayout(String text, int width, int height, int min, int max) {
+            return StickerRenderer.dialogLayout(ImeEditorActivity.this, text, width, height, min, max);
+        }
+
         @JavascriptInterface public String getGeneratorState() { return GeneratorStateStore.read(ImeEditorActivity.this); }
         @JavascriptInterface public String updateGeneratorState(String patch) {
             try { return GeneratorStateStore.update(ImeEditorActivity.this, patch); }
             catch (Exception error) { return "{\"error\":\"无法保存台词\"}"; }
         }
         @JavascriptInterface public String listAssets() {
-            try { return AssetStore.listAssets(ImeEditorActivity.this); }
+            try { return AssetStore.displayCatalog(ImeEditorActivity.this).toString(); }
             catch (Exception error) { return "{\"backgrounds\":[],\"characters\":[],\"emotions\":[]}"; }
         }
         @JavascriptInterface public String getAppInfo() {

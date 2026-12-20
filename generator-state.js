@@ -1,7 +1,7 @@
 (function () {
   "use strict";
   const key = "mahou.generatorState.v2";
-  const legacy = { text: "mahou.lineText", character: "mahou.character", emotion: "mahou.emotion", background: "mahou.background" };
+  const legacy = { text: "mahou.lineText", character: "mahou.character", emotion: "mahou.emotion", background: "mahou.background", game: "mahou.game" };
   const listeners = new Set();
   let state = { revision: -1 };
   let defaults = {};

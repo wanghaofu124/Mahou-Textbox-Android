@@ -16,7 +16,7 @@ public final class GeneratorStateStore {
     public static final String EXTRA_STATE_JSON = "stateJson";
 
     private static final String PREFS_NAME = "mahou_generator_state";
-    private static final String[] FIELDS = {"text", "character", "emotion", "background"};
+    private static final String[] FIELDS = {"text", "character", "emotion", "background", "game"};
     private static final int MAX_PATCH_CHARS = 128 * 1024;
     private static final int MAX_FIELD_CHARS = 16 * 1024;
 
